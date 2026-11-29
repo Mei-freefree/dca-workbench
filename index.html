@@ -164,6 +164,13 @@ let NEWLOG_PREFILL = null; // 从档位页「记一笔」跳来时预填 {key,lv
 /* 用户改过的规则（基金列表、档位、弹药…）存在本机，加载时覆盖默认值 */
 const K_CFG = "dca.cfg.v2";
 Object.assign(CFG, load(K_CFG, {}));
+/* 自愈守卫：双轨/月定投自动开关是后加的字段，旧存档可能缺或被改坏。
+   缺了就补回默认值，确保主页纳指卡一定显示单双轨，不用手动清缓存。 */
+const DUAL_DEFAULT = { key: "ndx", fund: "019172", openDD: 15, closeDD: 10, daily: 10, source: "补仓子弹（余额宝）" };
+if (!CFG.dual || typeof CFG.dual !== "object" || !CFG.dual.key) CFG.dual = { ...DUAL_DEFAULT };
+if (typeof CFG.monthlyDCAAuto !== "boolean") CFG.monthlyDCAAuto = true;
+/* 双轨标的必须仍在 targets 里，否则主页不渲染纳指双轨卡 */
+if (!CFG.targets[CFG.dual.key]) CFG.targets[CFG.dual.key] = { label: "纳斯达克100", code: "019172 平替", cap: 40, levels: [[25,10],[30,10],[35,10],[40,10]] };
 const CFG_DEFAULT = JSON.parse(JSON.stringify(CFG));
 /* 新增标的时保证 DATA / 额度桶这些结构存在 */
 Object.keys(CFG.targets).forEach(k => {
