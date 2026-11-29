@@ -50,6 +50,7 @@ TARGETS = [
         "levels": [(6, 100), (12, 100), (20, 200), (30, 200), (40, 200)],
         # 东财在 GitHub Actions 里基本取不到数（被限流/不可达），只留新浪源，避免每次多一条噪音告警
         "prefer": "sina", "em": None, "sina": ("cn", "sh000510"),
+        "tx": ("cn", "sh000510"),   # 腾讯日线备份源（新浪挂了也能取数）
         # 交易时段内用实时价（14:25 / 14:50 的当时价），不用昨天收盘价
         "live": "sh000510",
     },
@@ -61,6 +62,7 @@ TARGETS = [
         "key": "ndx", "label": "纳斯达克100", "fund": "019172", "cap": 40,
         "levels": [(25, 10), (30, 10), (35, 10), (40, 10)],
         "prefer": "sina", "em": None, "sina": ("us", ".NDX"),
+        "tx": ("us", "usNDX"),      # 腾讯日线备份源
     },
 ]
 LOOKBACK = 252
@@ -113,6 +115,19 @@ def closes_sina(kind, code):
         m = re.search(r"\((\[.*\])\)", raw, re.S)
     rows = json.loads(m.group(1))
     return [(r["d"], float(r["c"])) for r in rows]
+
+
+def closes_tencent(kind, code):
+    """腾讯日线（收盘价）：新浪挂了时的备份源。
+    A股用 fqkline，美股用 usfqkline；返回 [(日期, 收盘价)]。
+    K 线数组第 3 项（索引 2）是收盘价。"""
+    api = "fqkline" if kind == "cn" else "usfqkline"
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/%s/get?param=%s,day,,,320,qfq"
+           % (api, code))
+    d = json.loads(http_get(url, "https://gu.qq.com"))
+    node = (d.get("data") or {}).get(code) or {}
+    arr = node.get("day") or node.get("qfqday") or []
+    return [(r[0], float(r[2])) for r in arr if len(r) >= 3]
 
 
 def drop_today(rows):
@@ -276,7 +291,7 @@ def ensure(state, key):
 
 def main():
     state = load_state()
-    alerts, lines, warns = [], [], []
+    alerts, lines, warns, blocked = [], [], [], []
 
     for t in TARGETS:
         key = t["key"]
@@ -286,7 +301,7 @@ def main():
             st["used"] = 0
 
         order = []
-        for n in (t.get("prefer"), "sina", "em"):
+        for n in (t.get("prefer"), "sina", "tx", "em"):
             if t.get(n) and n not in order:
                 order.append(n)
 
@@ -308,7 +323,12 @@ def main():
         got = {}
         for name in order:
             try:
-                rows = closes_em(t["em"]) if name == "em" else closes_sina(*t["sina"])
+                if name == "em":
+                    rows = closes_em(t["em"])
+                elif name == "tx":
+                    rows = closes_tencent(*t["tx"])
+                else:
+                    rows = closes_sina(*t["sina"])
                 got[name] = stats(rows, live)
             except Exception as e:  # noqa: BLE001
                 warns.append("%s: %s 源取数失败（%s）" % (t["label"], name, str(e)[:60]))
@@ -321,12 +341,14 @@ def main():
         s = got[pref]
         dd = s["dd"]
         conflict = False
-        if len(got) == 2:
-            d2 = got["sina"]["dd"] if pref == "em" else got["em"]["dd"]
-            if abs(d2 - dd) > 0.5:
+        # 多源交叉核对：任一备份源与主源回撤相差过大就不发信号，请人工核对
+        for name, other in got.items():
+            if name == pref:
+                continue
+            if abs(other["dd"] - dd) > 0.5:
                 conflict = True
-                warns.append("%s 两源回撤相差 %.2f 个百分点（%.2f%% vs %.2f%%），本次不发信号，请人工核对"
-                             % (t["label"], abs(d2 - dd), dd, d2))
+                warns.append("%s 多源回撤相差 %.2f 个百分点（%s %.2f%% vs %s %.2f%%），本次不发信号，请人工核对"
+                             % (t["label"], abs(other["dd"] - dd), pref, dd, name, other["dd"]))
 
         # 创新高 → 全档复位
         if dd <= NEWHIGH and st["consumed"]:
@@ -345,19 +367,27 @@ def main():
                 nxt = (lv, amt)
                 break
 
+        intraday = s["quote"] == "intraday"
         if nxt and not conflict:
             lv, amt = nxt
             room = max(0, t["cap"] - st["used"])
             if room <= 0:
-                lines.append("| %s | %.2f%% | 已跌破 %d%% 档，但本月 %d/%d 已满 | - | - |"
+                # 跌破档位但本月额度已满：明确记下来，推送/页面都提示要等月初
+                blocked.append({"label": t["label"], "fund": t["fund"], "level": lv,
+                                "dd": dd, "used": st["used"], "cap": t["cap"],
+                                "intraday": intraday, "quoteTime": s["quote_time"]})
+                lines.append("| %s | %.2f%% | 已跌破 %d%% 档，但本月 %d/%d 已满 | - | 需等下月初 |"
                              % (t["label"], dd, lv, st["used"], t["cap"]))
             else:
                 real = min(amt, room)
+                month_used_before = st["used"]
                 st["consumed"].append(lv)
                 st["used"] += real
                 alerts.append({
                     "label": t["label"], "fund": t["fund"], "level": lv,
                     "amount": real, "dd": dd, "room": room - real,
+                    "roomBefore": room, "cap": t["cap"], "monthUsed": month_used_before,
+                    "intraday": intraday, "quoteTime": s["quote_time"],
                 })
                 lines.append("| %s | %.2f%% | **触发 %d%% 档** | %d 元 | 本月剩 %d/%d |"
                              % (t["label"], dd, lv, real, t["cap"] - st["used"], t["cap"]))
@@ -381,6 +411,8 @@ def main():
         }
 
     state["lastRun"] = NOW.strftime("%Y-%m-%d %H:%M:%S")
+    if alerts:
+        state["lastSignalDate"] = TODAY   # 当天推过补仓信号，14:50 日报就不再重复推
     save_state(state)
     write_data_json(state)
 
@@ -396,8 +428,17 @@ def main():
             "%s 跌破 %d%% 档，可补 %d 元" % (a["label"], a["level"], a["amount"]) for a in alerts
         ) + "**\n\n"
         head += "> 15:00 前下单按今日净值。补完记得在 `state.json` 里已自动记账，不用再改。\n\n"
+        if any(a["intraday"] for a in alerts):
+            head += ("> 注意：这是**盘中未收盘价**触发的。若尾盘拉回档位上方，本次补仓会占掉这一档，"
+                     "下次真跌破时该档已消化、不能补。想规避就等 14:50 那次确认。\n\n")
     else:
         head += "**今日无加仓信号** —— 按纪律：不动手。\n\n"
+    if blocked:
+        head += "**已跌破但本月额度已满（需等下月初）：**\n\n"
+        for b in blocked:
+            head += "- %s 跌破 %d%% 档（回撤 %.2f%%），本月 %d/%d 已满，不补。\n" % (
+                b["label"], b["level"], b["dd"], b["used"], b["cap"])
+        head += "\n"
 
     table = "| 标的 | 当前回撤 | 状态 | 该补 | 备注 |\n|---|---|---|---|---|\n" + "\n".join(lines) + "\n"
     foot = "\n以上为个人纪律执行提醒与信息整理，不构成投资建议，市场有风险，投资需谨慎。\n"
@@ -412,35 +453,58 @@ def main():
         with open(summary, "a", encoding="utf-8") as f:
             f.write(report)
 
-    should_push = bool(alerts) or os.environ.get("ALWAYS_NOTIFY") == "1"
+    # 推送：有信号 / 有"跌破但额度满" / 强制 ALWAYS_NOTIFY / 每天固定日报(DAILY_BRIEF=1)
+    # DAILY_BRIEF 由 workflow 在 14:50 那次 cron 传入；14:25 那次不传，只在有信号时推。
+    # 若当天已推过补仓信号，日报跳过，避免"日报无信号"和补仓信号自相矛盾。
+    daily = os.environ.get("DAILY_BRIEF") == "1" and state.get("lastSignalDate") != TODAY
+    should_push = bool(alerts) or bool(blocked) or daily or os.environ.get("ALWAYS_NOTIFY") == "1"
     if should_push:
-        push(push_title(alerts), push_body(alerts, state, warns))
+        push(push_title(alerts, blocked, daily), push_body(alerts, state, warns, blocked, daily))
     return 0
 
 
-def push_title(alerts):
+def push_title(alerts, blocked=None, daily=False):
+    blocked = blocked or []
     if alerts:
         t = "需要补仓：" + "、".join("%s %d元" % (a["label"], a["amount"]) for a in alerts)
         return t[:32]
+    if blocked:
+        return ("跌破但额度已满：" + "、".join(b["label"] for b in blocked))[:32]
+    if daily:
+        return "定投日报 %s：今日无信号" % NOW.strftime("%m-%d")
     return "定投检查 %s：今日无信号" % NOW.strftime("%m-%d")
 
 
-def push_body(alerts, state, warns):
+def push_body(alerts, state, warns, blocked=None, daily=False):
     """手机上看的一段话，不搬表格。"""
+    blocked = blocked or []
     out = []
     if alerts:
         out.append("## 今天要补")
         out.append("")
         for a in alerts:
-            out.append("**%s（%s）　%d 元**" % (a["label"], a["fund"], a["amount"]))
+            when = "（%s 盘中，未收盘）" % a["quoteTime"] if a.get("intraday") else ""
+            out.append("**%s（%s）　%d 元**%s" % (a["label"], a["fund"], a["amount"], when))
             out.append("")
             out.append("回撤 %.2f%%，跌破 %d%% 档" % (a["dd"], a["level"]))
             out.append("")
-            out.append("本月还剩 %d 元额度" % a["room"])
+            out.append("本月已用 %d / %d 元，本档补完还剩 %d 元额度" % (
+                a.get("monthUsed", 0), a.get("cap", 0), a["room"]))
+            if a.get("intraday"):
+                out.append("")
+                out.append("> ⚠ 这是**盘中价**触发。若尾盘拉回档位上方，这次补仓会占掉该档，"
+                           "下次真跌破就不能补；想更稳可等 14:50 那次确认再决定。")
         out.append("")
         out.append("> 15:00 前下单按今日净值。已经自动记账，不用再改文件。")
+    elif blocked:
+        out.append("## 已跌破档位，但本月额度已满")
+        out.append("")
+        for b in blocked:
+            out.append("- **%s** 回撤 %.2f%%，跌破 %d%% 档，但本月已用满 %d / %d 元 —— "
+                       "按纪律不补，等下月初额度重置。" % (
+                           b["label"], b["dd"], b["level"], b["used"], b["cap"]))
     else:
-        out.append("## 今天没有信号")
+        out.append("## 今天没有信号" if not daily else "## 定投日报 · 今日无信号")
         out.append("")
         out.append("按纪律：不动手，明天再看。")
 
