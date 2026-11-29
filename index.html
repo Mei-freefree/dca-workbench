@@ -438,6 +438,16 @@ function pageHome() {
          <button class="btn ghost" id="btn_dismissreset" style="margin-top:8px;padding:4px 10px;font-size:12px">知道了</button>
        </div>` : "";
 
+  // 纳指双轨标的缺失/被替换时的恢复入口：按纪律只补 A500 + 纳指，双轨必须挂在 019172 上
+  const ndxT = CFG.targets[CFG.dual ? CFG.dual.key : "ndx"];
+  const ndxMissing = !ndxT || !ndxT.code || !String(ndxT.code).includes("019172");
+  const dualRestore = ndxMissing
+    ? `<div class="card" style="border-left:4px solid var(--warn)">
+         <div style="font-weight:600;font-size:14px">纳指双轨标的不见了</div>
+         <div class="tiny" style="margin-top:5px">检测到「纳斯达克100 · 019172」被删除或换成了别的基金。双轨必须挂在这个标的上，不能张冠李戴。点下面一键恢复（不影响中证A500和你的补仓记录）。</div>
+         <button class="btn" id="btn_restoredual" style="margin-top:9px">一键恢复纳指双轨</button>
+       </div>` : "";
+
   // 双轨状态切换的操作提醒：去支付宝开/关摩根 019172 定投
   const dualNotice = (CFG.dual && de && DATA.dual.changed)
     ? `<div class="card" style="border-left:4px solid var(--warn)">
@@ -452,6 +462,7 @@ function pageHome() {
 
   return `
   ${resetNotice}
+  ${dualRestore}
   ${dualNotice}
   <div class="banner ${bannerCls}">
     <div class="t">${bannerT}</div>
@@ -911,6 +922,15 @@ VIEW.addEventListener("click", e => {
   }
   if (t.id === "btn_dualack") {
     dualAck(); render(); return;
+  }
+  if (t.id === "btn_restoredual") {
+    /* 一键恢复纳指双轨：不管当前 CFG 被改成什么样，都强制把 dual 和 targets.ndx 重建为 019172 */
+    CFG.dual = { key: "ndx", fund: "019172", openDD: 15, closeDD: 10, daily: 10, source: "补仓子弹（余额宝）" };
+    if (!CFG.targets["ndx"] || CFG.targets["ndx"].code !== "019172 平替") {
+      CFG.targets["ndx"] = { label: "纳斯达克100", code: "019172 平替", cap: 40, levels: [[25,10],[30,10],[35,10],[40,10]] };
+    }
+    /* A500 和其它标的完全不动，LOG 也不受影响 */
+    save(K_CFG, CFG); ensureData(); save(K_DATA, DATA); render(); return;
   }
   const dualBtn = t.closest("[data-dualset]");
   if (dualBtn) {
