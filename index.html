@@ -130,6 +130,11 @@ const CFG = {
     key: "ndx", fund: "019172",
     openDD: 15, closeDD: 10, daily: 10,
     source: "补仓子弹（余额宝）"
+  },
+  // 止盈阈值（路线B）：只对「有买入净值的补仓记录」计算，作为参考信号
+  takeProfit: {
+    annualTarget: 15,   // 年化收益率目标（%）
+    maxSinglePct: 45    // 单只持仓占比警戒线（%）
   }
 };
 
@@ -169,6 +174,9 @@ Object.assign(CFG, load(K_CFG, {}));
 const DUAL_DEFAULT = { key: "ndx", fund: "019172", openDD: 15, closeDD: 10, daily: 10, source: "补仓子弹（余额宝）" };
 if (!CFG.dual || typeof CFG.dual !== "object" || !CFG.dual.key) CFG.dual = { ...DUAL_DEFAULT };
 if (typeof CFG.monthlyDCAAuto !== "boolean") CFG.monthlyDCAAuto = true;
+if (!CFG.takeProfit || typeof CFG.takeProfit !== "object") CFG.takeProfit = { annualTarget: 15, maxSinglePct: 45 };
+if (!isFinite(CFG.takeProfit.annualTarget)) CFG.takeProfit.annualTarget = 15;
+if (!isFinite(CFG.takeProfit.maxSinglePct)) CFG.takeProfit.maxSinglePct = 45;
 /* 双轨标的必须仍在 targets 里，否则主页不渲染纳指双轨卡 */
 if (!CFG.targets[CFG.dual.key]) CFG.targets[CFG.dual.key] = { label: "纳斯达克100", code: "019172 平替", cap: 40, levels: [[25,10],[30,10],[35,10],[40,10]] };
 const CFG_DEFAULT = JSON.parse(JSON.stringify(CFG));
@@ -337,6 +345,66 @@ function addLog(rec) {
   LOG.push(rec);
   save(K_LOG, LOG);
   applyLogContribution(rec);
+}
+
+/* ============ 止盈计算（路线B）============
+   只对「填了买入净值」的补仓记录计算（定投每期不同价、成本复杂，不计入）。
+   → 已知持仓份额 = 补仓金额 / 买入净值
+   → 当前市值 = 份额 × 当前净值（data.json 每日同步）
+   → 收益率 = (市值-成本)/成本；年化 = (市值/成本)^(365/持有天数)-1
+   全部是「已知成本那部分」的估算，供参考，不自动触发卖出。 */
+function fundCodeOfTarget(key) {
+  const t = CFG.targets[key];
+  if (!t) return "";
+  const m = String(t.code || "").match(/\d{6}/);
+  return m ? m[0] : "";
+}
+function takeProfitData() {
+  const navs = DATA.navs || {};
+  const tp = CFG.takeProfit || { annualTarget: 15, maxSinglePct: 45 };
+  const holdings = {};  // code -> {name, cost, shares, market, days, firstDate}
+  const today = beijingNow();
+  const todayDate = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+
+  LOG.forEach(r => {
+    if (r.buyNav == null || !(r.buyNav > 0) || !(r.amount > 0)) return;
+    const code = fundCodeOfTarget(r.target);
+    if (!code) return;
+    const nav = navs[code];
+    const curNav = nav && nav.dwjz != null ? Number(nav.dwjz) : null;
+    if (!curNav) return;  // 没有当前净值，算不了
+    const shares = r.amount / r.buyNav;
+    const market = shares * curNav;
+    if (!holdings[code]) {
+      const f = CFG.funds.find(x => x.code === code);
+      holdings[code] = { code, name: f ? f.name : (CFG.targets[r.target] ? CFG.targets[r.target].label : code),
+        cost: 0, shares: 0, market: 0, firstDate: r.date || "", curNav };
+    }
+    const h = holdings[code];
+    h.cost += r.amount;
+    h.shares += shares;
+    h.market += market;
+    h.curNav = curNav;
+    if (r.date && (!h.firstDate || r.date < h.firstDate)) h.firstDate = r.date;
+  });
+
+  const list = Object.values(holdings).map(h => {
+    const days = h.firstDate ? Math.max(1, Math.round((todayDate - new Date(h.firstDate)) / 86400000)) : 0;
+    const ret = h.cost > 0 ? (h.market - h.cost) / h.cost * 100 : 0;
+    let annual = null;
+    if (days >= 30 && h.cost > 0) {
+      annual = (Math.pow(h.market / h.cost, 365 / days) - 1) * 100;
+    }
+    return { ...h, days, ret, annual };
+  });
+  const totalMarket = list.reduce((s, h) => s + h.market, 0);
+  list.forEach(h => { h.pct = totalMarket > 0 ? h.market / totalMarket * 100 : 0; });
+
+  // 年化信号：任一已知持仓年化 ≥ 目标 → 触发
+  const annualHit = list.find(h => h.annual != null && h.annual >= tp.annualTarget);
+  // 再平衡信号：任一已知持仓占比 ≥ 警戒线 → 触发
+  const pctHit = list.find(h => h.pct >= tp.maxSinglePct);
+  return { list, totalMarket, annualHit, pctHit, tp, hasData: list.length > 0 };
 }
 
 /* ============ 5. 小组件 ============ */
@@ -690,28 +758,52 @@ function pageRule() {
       <li>12–24 个月长期建仓，不追求快速满仓</li>
     </ul>
   </div>
-  <div class="card">
-    <div class="h">止盈信号 · 参考提醒 <span class="pill off">不自动触发</span></div>
-    <table>
-      <tr><th>信号</th><th>阈值</th><th>当前</th></tr>
-      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill off">未接入</span></td></tr>
-      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span class="pill off">自己算</span></td></tr>
-      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span class="pill off">自己看</span></td></tr>
-      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill off">人工判断</span></td></tr>
-    </table>
-    ${(() => {
-      const navs = DATA.navs || {};
-      const items = CFG.funds.map(f => {
-        const n = navs[f.code];
-        const dwjz = n && n.dwjz != null ? Number(n.dwjz).toFixed(4) : "—";
-        const d = n && n.jzrq ? new Date(n.jzrq).toLocaleDateString("zh-CN") : "";
-        return `<tr><td>${esc(f.name)}<br><span class="tiny">${esc(f.code)}</span></td><td class="mono">${dwjz}</td><td class="tiny">${d}</td></tr>`;
-      }).join("");
-      return `<div class="h" style="margin-top:12px">基金最新净值（每日更新）</div>
-      <table><tr><th>基金</th><th>单位净值</th><th>净值日期</th></tr>${items}</table>`;
-    })()}
-    <div class="tiny" style="margin-top:8px">现在是<b>建仓期</b>：四类止盈信号暂不自动触发，只作参考。上方列出各基金最新单位净值，供你对照「记录」页填的买入净值估算收益。是否止盈由你结合支付宝实际盈亏判断。</div>
-  </div>
+  ${(() => {
+    const tp = takeProfitData();
+    const t = CFG.takeProfit;
+    // 信号红绿灯：hit=触发(warn)，calc=有数据但未达标(ok)，none=没数据/未接入(off)
+    const annualCell = tp.annualHit
+      ? `<span class="pill warn">达标 ${tp.annualHit.annual.toFixed(1)}%</span>`
+      : (tp.hasData ? `<span class="pill ok">${tp.list.some(h=>h.annual!=null) ? "未达标" : "持有不足30天"}</span>` : `<span class="pill off">无买入净值记录</span>`);
+    const pctCell = tp.pctHit
+      ? `<span class="pill warn">${tp.pctHit.pct.toFixed(1)}% ≥ ${t.maxSinglePct}%</span>`
+      : (tp.hasData ? `<span class="pill ok">最高 ${Math.max(...tp.list.map(h=>h.pct)).toFixed(1)}%</span>` : `<span class="pill off">无买入净值记录</span>`);
+    const holdingRows = tp.list.map(h => `<tr>
+        <td>${esc(h.name)}<br><span class="tiny">${esc(h.code)}</span></td>
+        <td class="mono">${money(h.cost)}</td>
+        <td class="mono">${money(h.market)}</td>
+        <td class="mono">${h.ret>=0?"+":""}${h.ret.toFixed(2)}%</td>
+        <td class="mono">${h.annual!=null?(h.annual>=0?"+":"")+h.annual.toFixed(1)+"%":"—"}</td>
+        <td class="mono">${h.pct.toFixed(1)}%</td>
+      </tr>`).join("");
+    const holdingTable = tp.hasData
+      ? `<div class="h" style="margin-top:12px">已知持仓（仅算填过买入净值的补仓）</div>
+         <table><tr><th>基金</th><th>成本</th><th>市值</th><th>收益率</th><th>年化</th><th>占比</th></tr>${holdingRows}</table>`
+      : `<div class="tiny" style="margin-top:10px">去「记录」页给补仓记录填上<b>买入净值</b>，这里就能算出收益率、年化、占比。定投每期价格不同，暂不计入。</div>`;
+    return `<div class="card">
+      <div class="h">止盈信号 · 参考计算 <span class="pill off">不自动卖出</span></div>
+      <table>
+        <tr><th>信号</th><th>阈值</th><th>当前</th></tr>
+        <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill off">未接入数据源</span></td></tr>
+        <tr><td>年化收益目标</td><td class="mono">≥${t.annualTarget}%</td><td>${annualCell}</td></tr>
+        <tr><td>再平衡需要</td><td class="mono">占比≥${t.maxSinglePct}%</td><td>${pctCell}</td></tr>
+        <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill off">需你自己判断</span></td></tr>
+      </table>
+      ${holdingTable}
+      ${(() => {
+        const navs = DATA.navs || {};
+        const items = CFG.funds.map(f => {
+          const n = navs[f.code];
+          const dwjz = n && n.dwjz != null ? Number(n.dwjz).toFixed(4) : "—";
+          const d = n && n.jzrq ? new Date(n.jzrq).toLocaleDateString("zh-CN") : "";
+          return `<tr><td>${esc(f.name)}<br><span class="tiny">${esc(f.code)}</span></td><td class="mono">${dwjz}</td><td class="tiny">${d}</td></tr>`;
+        }).join("");
+        return `<div class="h" style="margin-top:12px">基金最新净值（每日更新）</div>
+        <table><tr><th>基金</th><th>单位净值</th><th>净值日期</th></tr>${items}</table>`;
+      })()}
+      <div class="tiny" style="margin-top:8px">现在是<b>建仓期</b>，信号只作参考、不自动卖出。收益率只算「填过买入净值」的补仓部分；年化需持有满30天才算。是否止盈仍以支付宝实际盈亏和你自己的判断为准。</div>
+    </div>`;
+  })()}
   <div class="card">
     <div class="h">数据口径（锁死）</div>
     <ul class="rules">
@@ -758,6 +850,11 @@ function collectCfg() {
   // 月定投：自动/手动开关
   const autoEl = document.getElementById("cf_monthlyDCAAuto");
   if (autoEl) CFG.monthlyDCAAuto = autoEl.checked;
+  // 止盈阈值（嵌套对象）
+  const at = document.getElementById("cf_annualTarget");
+  const ms = document.getElementById("cf_maxSinglePct");
+  if (at && isFinite(parseFloat(at.value))) CFG.takeProfit.annualTarget = parseFloat(at.value);
+  if (ms && isFinite(parseFloat(ms.value))) CFG.takeProfit.maxSinglePct = parseFloat(ms.value);
   document.querySelectorAll("[data-target]").forEach(card => {
     const key = card.dataset.target, t = CFG.targets[key];
     if (!t) return;
@@ -818,6 +915,13 @@ function pageSettings() {
     </div>
     <div class="field"><label>弹药(元)</label><input class="inp" data-cf="ammo" value="${CFG.ammo}"></div>
     <div class="field"><label>应急金(元)</label><input class="inp" data-cf="emergency" value="${CFG.emergency}"></div>
+  </div>
+
+  <div class="card">
+    <div class="h">止盈阈值（参考信号，不自动卖出）</div>
+    <div class="field"><label>年化收益目标(%)</label><input class="inp" id="cf_annualTarget" type="number" step="0.5" value="${CFG.takeProfit.annualTarget}"></div>
+    <div class="field"><label>单只占比警戒(%)</label><input class="inp" id="cf_maxSinglePct" type="number" step="1" value="${CFG.takeProfit.maxSinglePct}"></div>
+    <div class="tiny" style="margin-top:4px">只对填过买入净值的补仓记录计算；年化需持有满30天。到线只是提醒，卖不卖你自己定。</div>
   </div>
 
   <div class="card">
