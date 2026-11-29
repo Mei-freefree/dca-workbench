@@ -734,11 +734,18 @@ function pageLog() {
 function pageRule() {
   return `
   <div class="card">
-    <div class="h">定投（自动扣款，长期只投不择时）</div>
-    <table><tr><th>基金</th><th>频率</th><th>月折算</th></tr>
-    ${CFG.funds.map(f => `<tr><td>${esc(f.name)}<br><span class="tiny">${esc(f.code)}${f.tag ? " · " + esc(f.tag) : ""}</span></td><td>${esc(f.freq)}</td><td class="mono">${f.perMonth}</td></tr>`).join("")}
+    <div class="h">定投（自动扣款，长期只投不择时） <span class="pill">可直接改</span></div>
+    <table><tr><th>基金</th><th>代码</th><th>频率</th><th>月投入</th></tr>
+    ${CFG.funds.map(f => `<tr data-kind="fund">
+      <td><input class="inp" data-f="name" value="${esc(f.name)}" style="width:100%"></td>
+      <td><input class="inp" data-f="code" value="${esc(f.code)}" style="width:72px"></td>
+      <td><input class="inp" data-f="freq" value="${esc(f.freq)}" style="width:60px"></td>
+      <td><input class="inp mono" data-f="perMonth" value="${f.perMonth}" style="width:56px"></td>
+    </tr>`).join("")}
     </table>
-    <div class="tiny" style="margin-top:8px">月投入合计约 ${CFG.funds.reduce((s, f) => s + f.perMonth, 0)} 元（交易日数折算，实际扣款略有浮动）。生活费结余覆盖，不碰子弹。</div>
+    <div class="tiny" style="margin-top:8px">月投入合计约 <b id="rulePlanTotal">${CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0)}</b> 元（交易日数折算，实际扣款略有浮动）。生活费结余覆盖，不碰子弹。</div>
+    <button class="btn" id="btn_saveplan" style="margin-top:10px">保存定投计划</button>
+    <span class="tiny" id="saveplanmsg" style="margin-left:8px"></span>
   </div>
   <div class="card">
     <div class="h">手动补仓（按档位）</div>
@@ -989,7 +996,7 @@ function render() {
   const srcTag = DATA.src === "live" ? "实时盘中"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130edit";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130plan";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1078,6 +1085,14 @@ VIEW.addEventListener("click", e => {
 
   /* ---- 设置页 ---- */
   if (t.id === "btn_savecfg") { collectCfg(); saveCfg(); render(); return; }
+  if (t.id === "btn_saveplan") {
+    collectCfg();          // 复用：把页面里 [data-kind=fund] 的 name/code/freq/perMonth 读回 CFG.funds
+    CFG.monthlyDCAAuto = true;   // 定投计划即基金表，保存后月定投回归"自动＝基金合计"
+    saveCfg(); render();
+    const msg = document.getElementById("saveplanmsg");
+    if (msg) msg.textContent = "已保存";
+    return;
+  }
   if (t.id === "btn_resetcfg") {
     Object.keys(CFG).forEach(k => delete CFG[k]);
     Object.assign(CFG, JSON.parse(JSON.stringify(CFG_DEFAULT)));
@@ -1243,6 +1258,13 @@ VIEW.addEventListener("input", e => {
   if (e.target && e.target.id === "cf_monthlyDCA") {
     const auto = document.getElementById("cf_monthlyDCAAuto");
     if (auto) auto.checked = false;
+  }
+  // 纪律页定投计划：改月投入时实时更新合计
+  if (e.target && e.target.matches && e.target.matches('[data-kind="fund"] [data-f="perMonth"]')) {
+    const total = [...document.querySelectorAll('[data-kind="fund"] [data-f="perMonth"]')]
+      .reduce((s, x) => s + (parseFloat(x.value) || 0), 0);
+    const tot = document.getElementById("rulePlanTotal");
+    if (tot) tot.textContent = total;
   }
 });
 VIEW.addEventListener("change", e => {
