@@ -599,7 +599,7 @@ function pageLog() {
     <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">${editing ? "保存修改" : "添加记录"}</button>
     <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
   </div>`;
-  const rows = LOG.slice().reverse().map((r, i) => {
+  const rows = LOG.slice().sort((a, b) => (a.date||"").localeCompare(b.date||"")).reverse().map((r, i) => {
     const idx = LOG.length - 1 - i;
     const tg = CFG.targets[r.target];
     const label = tg ? esc(tg.label) : "已删除标的";
