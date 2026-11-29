@@ -237,6 +237,17 @@ function monthlyDCA() {
   if (CFG.monthlyDCAAuto === false) return CFG.monthlyDCA || 0;
   return CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
 }
+/* 双轨叠加的额外月定投：单轨时该基金的基础份额已在 funds 里，不重复算；
+   双轨时多投的那一份（daily/日）按每月约 21 个交易日折算，走子弹。
+   state 传 "single"/"double" 可指定口径，不传则按当前实际状态 */
+function dualMonthlyExtra(state) {
+  let extra = 0;
+  (CFG.duals || []).forEach(d => {
+    const st = state != null ? state : ((dualEval(d.key) || {}).state);
+    if (st === "double") extra += (Number(d.daily) || 0) * 21;
+  });
+  return extra;
+}
 
 function usedThisMonth(key) {
   if (DATA.usedMonth !== thisMonth()) {           // 跨月自动重置
@@ -483,6 +494,18 @@ function pageHome() {
   const assetsTxt = CFG.totalAssets > 0 ? `≈${(CFG.totalAssets / 10000).toFixed(2)} 万` : "未填";
   const hasAmmo = CFG.ammo > 0;
   const ammoTxt = hasAmmo ? money(ammo.left) : "—";
+  // 月定投：单轨基数 + 双轨叠加（按当前实际轨道状态），单/双分开列清
+  const dcaBase = monthlyDCA();
+  const dcaDoubleFull = dcaBase + dualMonthlyExtra("double");
+  const dcaExtra = dualMonthlyExtra();
+  const dcaNow = dcaBase + dcaExtra;
+  const activeDoubles = (CFG.duals || []).filter(d => (dualEvals[d.key] || {}).state === "double");
+  const dcaDetail = (CFG.duals || []).length
+    ? `单轨 ${dcaBase} / 双轨全开 ${dcaDoubleFull} 元·月（双轨每开一条叠加 ${(CFG.duals[0].daily || 0) * 21}/月，走子弹）`
+    : "";
+  const dcaStatTxt = activeDoubles.length
+    ? `${dcaNow} <span class="pill warn">双轨</span>`
+    : `${dcaBase}${CFG.monthlyDCAAuto === false ? ' <span class="tiny">(手动)</span>' : ''}`;
 
   const resetNotice = DATA.resetNotice
     ? `<div class="card" style="border-left:4px solid var(--accent)">
@@ -527,9 +550,10 @@ function pageHome() {
   </div>
   <div class="row" style="margin-bottom:12px">
     <div class="stat"><div class="k">总资产</div><div class="v mono">${assetsTxt}</div></div>
-    <div class="stat"><div class="k">月定投</div><div class="v mono">${monthlyDCA()}${CFG.monthlyDCAAuto === false ? ' <span class="tiny">(手动)</span>' : ''}</div></div>
+    <div class="stat"><div class="k">月定投</div><div class="v mono">${dcaStatTxt}</div></div>
     <div class="stat"><div class="k">弹药</div><div class="v mono">${ammoTxt}</div></div>
   </div>
+  ${dcaDetail ? `<div class="tiny" style="margin:-6px 0 12px">月定投口径：${esc(dcaDetail)}。当前${activeDoubles.length ? `有 ${activeDoubles.length} 条双轨开着，实际约 ${dcaNow} 元/月` : '全部单轨，实际 ' + dcaBase + ' 元/月'}。</div>` : ""}
   ${targetCards}
   <div class="card">
     <div class="h">补仓弹药 · ${hasAmmo ? "余 " + money(ammo.left) + " 元" : "未填"}${hasAmmo ? "" : ' <span class="pill off">去设置页填一次</span>'}</div>
@@ -880,6 +904,7 @@ function pageSettings() {
         <input type="checkbox" id="cf_monthlyDCAAuto" ${CFG.monthlyDCAAuto === false ? "" : "checked"}> 自动＝基金合计（当前 ${CFG.funds.reduce((s,f)=>s+(Number(f.perMonth)||0),0)} 元）
       </label>
       <div class="tiny" style="margin-top:4px">勾选＝自动汇总（改基金后跟着变）；取消勾选＝用上面手填的数。</div>
+      <div class="tiny" style="margin-top:4px">单轨 ${monthlyDCA()} 元/月；双轨全开 ${monthlyDCA() + dualMonthlyExtra("double")} 元/月（每条双轨叠加 daily×21，走子弹）。当前实际 ${monthlyDCA() + dualMonthlyExtra()} 元/月。</div>
     </div>
     <div class="field"><label>弹药(元)</label><input class="inp" data-cf="ammo" value="${CFG.ammo}"></div>
     <div class="field"><label>应急金(元)</label><input class="inp" data-cf="emergency" value="${CFG.emergency}"></div>
@@ -961,7 +986,7 @@ function render() {
   const srcTag = DATA.src === "live" ? "实时盘中"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130dual";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130dca";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
