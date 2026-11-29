@@ -2,9 +2,11 @@ name: 定投补仓信号检查
 
 on:
   schedule:
-    - cron: "25 6 * * 1-5"
-    - cron: "50 6 * * 1-5"
-  workflow_dispatch: {}
+    # 北京时间 14:30 与 14:50（UTC 06:30 / 06:50），每日
+    # 两次是为了对冲 GitHub 定时任务排队延迟，第二次若已补过档会自动跳过
+    - cron: "30 6 * * *"
+    - cron: "50 6 * * *"
+  workflow_dispatch: {}   # 也可以在网页上手动点一次试试
 
 permissions:
   contents: write
@@ -19,9 +21,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: 检查信号
         env:
           SCT_KEY: ${{ secrets.SCT_KEY }}
@@ -29,8 +33,11 @@ jobs:
           BARK_URL: ${{ secrets.BARK_URL }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
-          DAILY_BRIEF: ${{ github.event.schedule == '50 6 * * 1-5' && '1' || (github.event_name == 'workflow_dispatch' && '1' || '0') }}
+          # 14:50 那次 cron 额外推一条"今日状态日报"，即使无信号也推；
+          # 手动触发默认也推日报，方便点一次就看到当前状态。
+          DAILY_BRIEF: ${{ github.event.schedule == '50 6 * * *' && '1' || (github.event_name == 'workflow_dispatch' && '1' || '0') }}
         run: python check.py
+
       - name: 回写状态与页面数据
         run: |
           if [ -n "$(git status --porcelain state.json data.json)" ]; then
