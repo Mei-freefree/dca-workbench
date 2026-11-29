@@ -121,6 +121,14 @@ const CFG = {
     ndx:  { label: "纳斯达克100", code: "019172 平替", cap: 40,
       // 美股在北京时间 14:25 尚未开盘，无当日实时，沿用隔夜收盘
       levels: [[25,10],[30,10],[35,10],[40,10]] }
+  },
+  // 纳指双轨定投：019172 从「手动补仓」改为「条件定投开关」
+  // 单轨：只南方 016452 每日10；双轨：再叠加摩根 019172 每日10（走子弹）
+  // 滞回：回撤≥15% 开双轨，≤10% 关双轨，中间维持原状态（防来回抖）
+  dual: {
+    key: "ndx", fund: "019172",
+    openDD: 15, closeDD: 10, daily: 10,
+    source: "补仓子弹（余额宝）"
   }
 };
 
@@ -135,7 +143,9 @@ const DEFAULT_DATA = {
   // A500：11 月已补 6/12/20 三档 = 400 元
   // 纳指：25% 档还没触发（当前回撤约 19.8%），本月实际 0 元
   usedMonth: "2026-11",
-  used: { a500: 400, ndx: 0 }
+  used: { a500: 400, ndx: 0 },
+  // 纳指双轨状态：single=单轨(只南方10) / double=双轨(再叠加摩根10)
+  dual: { state: "single", since: "", dd: null, changed: false }
 };
 
 /* ============ 3. 存储 ============ */
@@ -160,6 +170,7 @@ Object.keys(CFG.targets).forEach(k => {
   if (DATA.used[k] == null) DATA.used[k] = 0;
   if (!DATA.consumed[k]) DATA.consumed[k] = [];
 });
+if (!DATA.dual) DATA.dual = { state: "single", since: "", dd: null, changed: false };
 
 /* ============ 4. 计算 ============ */
 const dd = t => { const d = DATA[t]; return (d && d.high) ? (d.high - d.close) / d.high * 100 : 0; };
@@ -194,6 +205,8 @@ function nextLevel(key) {
 function signal() {
   const out = [];
   for (const key of Object.keys(CFG.targets)) {
+    // 019172 已改为双轨定投开关，不再走手动补仓档位
+    if (CFG.dual && key === CFG.dual.key) continue;
     const cur = dd(key);
     const done = consumedLevels(key);
     const hit = CFG.targets[key].levels.filter(([lv]) => cur >= lv && !done.has(lv));
@@ -214,6 +227,40 @@ function ammoLeft() {
   const used = keys.reduce((s, k) => s + usedThisMonth(k), 0);
   const left = CFG.ammo - used;
   return { left, used };
+}
+
+/* 纳指双轨定投状态机：回撤≥openDD 开双轨，≤closeDD 关双轨，中间维持原状态（滞回） */
+function dualEval() {
+  const c = CFG.dual;
+  const cur = dd(c.key);
+  const high = (DATA[c.key] || {}).high || 0;
+  const openPrice = high * (1 - c.openDD / 100);
+  const closePrice = high * (1 - c.closeDD / 100);
+  let target = DATA.dual.state;
+  let should = "";
+  if (cur >= c.openDD) { target = "double"; should = "开双轨"; }
+  else if (cur <= c.closeDD) { target = "single"; should = "关双轨"; }
+  // 中间滞回带：维持原状态
+  const changed = target !== DATA.dual.state;
+  return {
+    cur, state: target, prev: DATA.dual.state, should, changed,
+    openDD: c.openDD, closeDD: c.closeDD, openPrice, closePrice
+  };
+}
+/* 依据当前回撤推进状态并持久化；返回双轨评估对象 */
+function dualSync() {
+  const e = dualEval();
+  DATA.dual.dd = Math.round(e.cur * 100) / 100;
+  if (e.changed) {
+    DATA.dual.state = e.state;
+    DATA.dual.since = DATA.asOf;
+    DATA.dual.changed = true;   // 待办提醒：去支付宝开/关摩根定投
+    save(K_DATA, DATA);
+  }
+  return e;
+}
+function dualAck() { // 用户点「已在支付宝处理」
+  DATA.dual.changed = false; save(K_DATA, DATA);
 }
 
 /* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
@@ -256,6 +303,7 @@ function pageHome() {
   const ammo = ammoLeft();
   // 本月额度已满、却已跌破某档 —— 页面直说"触发也需等月初"
   const blocked = Object.keys(CFG.targets).map(key => {
+    if (CFG.dual && key === CFG.dual.key) return null;  // 019172 走双轨，不走手动补仓
     const cur = dd(key), done = consumedLevels(key), t = CFG.targets[key];
     const hit = t.levels.find(([lv]) => cur >= lv && !done.has(lv));
     const used = usedThisMonth(key);
@@ -278,29 +326,45 @@ function pageHome() {
       ? blocked.map(b => `${CFG.targets[b.key].label} 跌破 ${b.level}% 档，但本月 ${b.used}/${b.cap} 已满 —— 按纪律不补，等下月初额度重置。`).join("；")
       : `${Object.keys(CFG.targets).length} 只都还在各自的档位上方。按纪律：不动手。`;
 
+  const de = CFG.dual ? dualEval() : null;
   const targetCards = Object.keys(CFG.targets).map(key => {
     const cur = dd(key), nx = nextLevel(key);
     const t = CFG.targets[key];
     const d = DATA[key] || {};
-    const pctToNext = nx && nx.far ? Math.max(0, Math.min(100, (cur / nx.level) * 100)) : 100;
+    const isDual = CFG.dual && key === CFG.dual.key;
+    // 双轨标的的进度条按"距开轨线"画；普通标的按"距下一档"画
+    const pctToNext = isDual
+      ? (d.high > 0 ? Math.max(0, Math.min(100, (cur / de.openDD) * 100)) : 0)
+      : (nx && nx.far ? Math.max(0, Math.min(100, (cur / nx.level) * 100)) : 100);
     const gap = (nx && nx.far && d.close > 0) ? (d.close - d.high * (1 - nx.level / 100)) / d.close * 100 : null;
     const monthUsed = usedThisMonth(key);
     const full = monthUsed >= t.cap;
+    // 双轨标的：描述当前轨道 + 开/关线距离
+    const bodyTxt = isDual
+      ? (d.high > 0 && d.close > 0)
+        ? (de.state === "double"
+          ? `当前<b>双轨</b>（南方10 + 摩根10）· 回撤收窄到 ${de.closeDD}% 关双轨，还需涨 <b class="mono">${fmt2(Math.abs(de.closePrice - d.close) / d.close * 100)}%</b>`
+          : `当前<b>单轨</b>（只南方10）· 回撤到 ${de.openDD}% 开双轨，还需跌 <b class="mono">${fmt2(Math.abs(d.close - de.openPrice) / d.close * 100)}%</b>`)
+        : `还没填价格 · 去「手动更新收盘数据」补上 ${esc(t.label)} 的收盘价与 52 周高`
+      : ((d.high > 0 && d.close > 0) ? (nx ? (nx.far
+          ? `下一档 ${nx.level}%（该补 ${nx.amount} 元）· 还需再跌 <b class="mono">${gap == null ? "-" : fmt2(gap)}%</b>`
+          : `已跌破 ${nx.level}% 档 · 本档还没补`) : "所有档位已消化")
+        : `还没填价格 · 去「手动更新收盘数据」补上 <b class="mono">${esc(t.label)}</b> 的收盘价与 52 周高`);
+    const usedTxt = isDual
+      ? `资金：${esc(CFG.dual.source)} · 单轨10/日 → 双轨20/日`
+      : `本月 ${money(monthUsed)} / ${t.cap} 元 ${full ? '<span class="pill off">已满</span>' : '<span class="pill ok">可补</span>'}`;
     return `<div class="card">
       <div style="display:flex;justify-content:space-between;align-items:baseline">
         <div><b>${t.label}</b> <span class="tiny">${t.code || ""}</span></div>
-        <div class="mono" style="font-size:19px;font-weight:700">${fmt2(cur)}%</div>
+        <div style="text-align:right">
+          <div class="mono" style="font-size:19px;font-weight:700;line-height:1.2">${fmt2(cur)}%</div>
+          <div class="tiny" style="font-size:10px">距52周高回撤</div>
+        </div>
       </div>
-      ${bar(pctToNext, cur > 20)}
-      <div class="tiny" style="margin-top:6px">
-        ${(d.high > 0 && d.close > 0) ? (nx ? (nx.far
-          ? `下一档 ${nx.level}%（该补 ${nx.amount} 元）· 还需再跌 <b class="mono">${gap == null ? "-" : fmt2(gap)}%</b>`
-          : `已跌破 ${nx.level}% 档 · 本档还没补`) : "所有档位已消化")
-        : `还没填价格 · 去「手动更新收盘数据」补上 <b class="mono">${esc(t.label)}</b> 的收盘价与 52 周高`}
-      </div>
-      <div class="tiny" style="margin-top:2px">
-        本月 ${money(monthUsed)} / ${t.cap} 元 ${full ? '<span class="pill off">已满</span>' : '<span class="pill ok">可补</span>'}
-      </div>
+      ${isDual ? `<div style="margin:4px 0"><span class="pill ${de.state === 'double' ? 'warn' : 'ok'}">${de.state === 'double' ? '双轨' : '单轨'}</span>${DATA.dual.changed ? ' <span class="pill warn">去支付宝处理</span>' : ''}</div>` : ""}
+      ${bar(pctToNext, isDual ? true : cur > 20)}
+      <div class="tiny" style="margin-top:6px">${bodyTxt}</div>
+      <div class="tiny" style="margin-top:2px">${usedTxt}</div>
     </div>`;
   }).join("");
 
@@ -315,8 +379,21 @@ function pageHome() {
          <button class="btn ghost" id="btn_dismissreset" style="margin-top:8px;padding:4px 10px;font-size:12px">知道了</button>
        </div>` : "";
 
+  // 双轨状态切换的操作提醒：去支付宝开/关摩根 019172 定投
+  const dualNotice = (CFG.dual && de && DATA.dual.changed)
+    ? `<div class="card" style="border-left:4px solid var(--warn)">
+         <div style="font-weight:600;font-size:14px">纳指双轨：请去支付宝${de.state === "double" ? "开启" : "暂停"}摩根纳指定投</div>
+         <div class="tiny" style="margin-top:5px">
+           回撤已${de.state === "double" ? "达到" : "收窄到"} ${de.state === "double" ? de.openDD : de.closeDD}% 线（${fmt2(de.cur)}%），
+           ${de.state === "double" ? "开始双轨：南方10 + 摩根10（共20/日，走子弹）" : "恢复单轨：只留南方10/日"}。
+           在支付宝${de.state === "double" ? "开启 019172 每日10定投" : "暂停 019172 定投"}后点下面确认。
+         </div>
+         <button class="btn" id="btn_dualack" style="margin-top:9px">已在支付宝处理</button>
+       </div>` : "";
+
   return `
   ${resetNotice}
+  ${dualNotice}
   <div class="banner ${bannerCls}">
     <div class="t">${bannerT}</div>
     <div class="d">${bannerD}</div>
@@ -357,6 +434,37 @@ function pageHome() {
 function pageLadder() {
   return Object.keys(CFG.targets).map(key => {
     const t = CFG.targets[key], cur = dd(key), done = consumedLevels(key);
+    // 双轨标的：显示开/关轨规则与当前状态，不再显示手动补仓档位表
+    if (CFG.dual && key === CFG.dual.key) {
+      const de = dualEval(), c = CFG.dual;
+      const high = (DATA[key] || {}).high || 0, close = (DATA[key] || {}).close || 0;
+      // 开轨目标：跌到 openPrice 以下；关轨目标：涨到 closePrice 以上
+      const openGap = close > 0 ? (close - de.openPrice) / close * 100 : NaN;   // >0 还需跌
+      const closeGap = close > 0 ? (de.closePrice - close) / close * 100 : NaN; // >0 还需涨
+      const row = (title, ddLine, price, gap, dir, act) => `<tr>
+        <td><b>${title}</b><br><span class="tiny">回撤 ${ddLine}</span></td>
+        <td class="mono">${price > 0 ? price.toFixed(2) : "-"}</td>
+        <td>${isFinite(gap) ? (gap > 0.005 ? `还需${dir} ${gap.toFixed(2)}%` : '<span class="pill ok">已满足</span>') : "-"}</td>
+        <td>${act}</td></tr>`;
+      return `<div class="card">
+        <div class="h" style="display:flex;justify-content:space-between;align-items:center">
+          <span>纳斯达克100 · 双轨定投</span>
+          <span class="pill ${de.state === "double" ? "warn" : "ok"}">${de.state === "double" ? "双轨中" : "单轨中"}</span>
+        </div>
+        <div class="tiny">现价 <b class="mono">${close}</b> · 52 周高 <b class="mono">${high}</b></div>
+        <table style="margin-top:10px">
+          <tr><th>动作</th><th>触发点</th><th>距离</th><th>当前</th></tr>
+          ${row("开双轨", c.openDD + "%", de.openPrice, openGap, "跌",
+            de.state === "double" ? '<span class="pill warn">已开启</span>' : '<span class="pill off">待触发</span>')}
+          ${row("关双轨", c.closeDD + "%", de.closePrice, closeGap, "涨",
+            de.state === "single" ? '<span class="pill ok">单轨</span>' : '<span class="pill off">待触发</span>')}
+        </table>
+        <div class="tiny" style="margin-top:8px">
+          单轨：南方016452 每日10 · 双轨：再加摩根${esc(c.fund)} 每日10（走${esc(c.source)}）· 共20/日。<br>
+          10%–15% 之间是滞回带，维持当前轨道不变，防来回开关。
+        </div>
+      </div>`;
+    }
     const monthUsed = usedThisMonth(key);
     const full = monthUsed >= t.cap;
     const high = DATA[key].high, close = DATA[key].close;
@@ -377,7 +485,7 @@ function pageLadder() {
     }).join("");
     return `<div class="card">
       <div class="h" style="display:flex;justify-content:space-between;align-items:center">
-        <span>${t.label} · 回撤 ${fmt2(cur)}%</span>
+        <span>${t.label} · 距52周高回撤 ${fmt2(cur)}%</span>
         <button class="btn ghost" data-reset="${key}" style="padding:4px 9px;font-size:11px">创新高复位</button>
       </div>
       <div class="tiny">现价 <b class="mono">${close}</b> · 52 周高 <b class="mono">${high}</b> · 触发点 = 52 周高 ×(1−档位)</div>
@@ -460,16 +568,29 @@ function pageRule() {
     <div class="tiny" style="margin-top:8px">月投入合计约 ${CFG.funds.reduce((s, f) => s + f.perMonth, 0)} 元（交易日数折算，实际扣款略有浮动）。生活费结余覆盖，不碰子弹。</div>
   </div>
   <div class="card">
-    <div class="h">手动补仓</div>
+    <div class="h">手动补仓（按档位）</div>
     <ul class="rules">
-      <li>只补：${Object.keys(CFG.targets).map(k => `${esc(CFG.targets[k].label)}（${esc(CFG.targets[k].code || "")}）`).join("、")}</li>
+      <li>只补：${Object.keys(CFG.targets).filter(k => !(CFG.dual && k === CFG.dual.key)).map(k => `${esc(CFG.targets[k].label)}（${esc(CFG.targets[k].code || "")}）`).join("、")}</li>
       <li>其余基金只吃定投，绝不手动补</li>
       <li>只有「当日首次跌破尚未消化的档位」才补，不追认浅档</li>
       <li>绝不连续多日买入；反弹站上浅档则该档复活</li>
       <li>真创新高（回撤归零）→ 全部档位复位</li>
-      <li>${Object.keys(CFG.targets).map(k => `${CFG.targets[k].label} 月封顶 ${CFG.targets[k].cap}`).join("，")}</li>
+      <li>${Object.keys(CFG.targets).filter(k => !(CFG.dual && k === CFG.dual.key)).map(k => `${CFG.targets[k].label} 月封顶 ${CFG.targets[k].cap}`).join("，")}</li>
     </ul>
   </div>
+  ${CFG.dual ? (() => { const de = dualEval(), c = CFG.dual; return `
+  <div class="card">
+    <div class="h">纳指双轨定投（取代 019172 手动档位）</div>
+    <ul class="rules">
+      <li>单轨：南方纳指100（016452）每日 10，雷打不动</li>
+      <li>开双轨：回撤达 <b>${c.openDD}%</b>（触及 ${de.openPrice.toFixed(2)}）→ 去支付宝<b>开启</b>摩根（${c.fund}）每日 10，共 20/日</li>
+      <li>关双轨：回撤收窄到 <b>${c.closeDD}%</b>（回到 ${de.closePrice.toFixed(2)}）→ 去支付宝<b>暂停</b>摩根，恢复单轨</li>
+      <li>10%–15% 为滞回带，维持当前轨道不变，防来回开关</li>
+      <li>摩根那 10 元走<b>${esc(c.source)}</b>，不挤生活费结余</li>
+      <li>当前：<span class="pill ${de.state === "double" ? "warn" : "ok"}">${de.state === "double" ? "双轨" : "单轨"}</span> 回撤 ${fmt2(de.cur)}%</li>
+    </ul>
+    <div class="tiny" style="margin-top:8px">价格决定开关、每日定投决定节奏，两层独立。开/关动作需你本人在支付宝执行，工作台只算状态、到线提醒。</div>
+  </div>`; })() : ""}
   <div class="card">
     <div class="h">三道刹车</div>
     <ul class="rules">
@@ -658,6 +779,9 @@ function render() {
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
   document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag;
+  // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
+  // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
+  if (CFG.dual && DATA.src) dualSync();
   VIEW.innerHTML = PAGES[TAB]();
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === TAB));
   updateModeInfo();
@@ -676,6 +800,9 @@ VIEW.addEventListener("click", e => {
 
   if (t.id === "btn_dismissreset") {
     delete DATA.resetNotice; save(K_DATA, DATA); render(); return;
+  }
+  if (t.id === "btn_dualack") {
+    dualAck(); render(); return;
   }
   if (t.id === "btn_save") {
     const asof = document.getElementById("f_asof").value.trim() || DATA.asOf;
