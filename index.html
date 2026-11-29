@@ -169,9 +169,11 @@ const thisMonth = () => DATA.asOf.slice(0, 7);
 
 function usedThisMonth(key) {
   if (DATA.usedMonth !== thisMonth()) {           // 跨月自动重置
+    const oldMonth = DATA.usedMonth;
     DATA.usedMonth = thisMonth();
     DATA.used = {}; DATA.consumed = {};
     Object.keys(CFG.targets).forEach(k => { DATA.used[k] = 0; DATA.consumed[k] = []; });
+    DATA.resetNotice = `已进入 ${thisMonth()}，上月（${oldMonth || "—"}）额度已重置，本月额度与已消化档位全部归零。`;
     save(K_DATA, DATA);
   }
   return DATA.used[key] || 0;
@@ -199,8 +201,11 @@ function signal() {
     const monthUsed = usedThisMonth(key);
     const cap = CFG.targets[key].cap;
     const room = cap - monthUsed;
+    if (room <= 0) continue; // 本月额度已满 —— 交给 pageHome 的 blocked 分支提示"等下月初"
     const [lv, amt] = hit[hit.length - 1];
-    out.push({ key, level: lv, amount: Math.min(amt, Math.max(room, 0)), room, cap, monthUsed });
+    const d = DATA[key] || {};
+    out.push({ key, level: lv, amount: Math.min(amt, room), room, roomBefore: room,
+      cap, monthUsed, intraday: d.quote === "intraday", quoteTime: d.quoteTime || "" });
   }
   return out;
 }
@@ -257,11 +262,29 @@ function ring(pct, label, val) {
 function pageHome() {
   const sig = signal();
   const ammo = ammoLeft();
-  const bannerCls = sig.length ? "yes" : "no";
-  const bannerT = sig.length ? "有加仓信号 / 或需核对" : "今日无加仓信号";
+  // 本月额度已满、却已跌破某档 —— 页面直说"触发也需等月初"
+  const blocked = Object.keys(CFG.targets).map(key => {
+    const cur = dd(key), done = consumedLevels(key), t = CFG.targets[key];
+    const hit = t.levels.find(([lv]) => cur >= lv && !done.has(lv));
+    const used = usedThisMonth(key);
+    return hit && used >= t.cap ? { key, level: hit[0], used, cap: t.cap } : null;
+  }).filter(Boolean);
+
+  const bannerCls = (sig.length || blocked.length) ? "yes" : "no";
+  const bannerT = sig.length ? "有加仓信号 / 或需核对"
+    : blocked.length ? "已跌破档位，但本月额度已满" : "今日无加仓信号";
   const bannerD = sig.length
-    ? sig.map(s => `${CFG.targets[s.key].label} 已跌破 ${s.level}% 档，本档额度内可补 ${s.amount} 元（本月余 ${s.room} 元）`).join("；")
-    : `${Object.keys(CFG.targets).length} 只都还在各自的档位上方，或本月额度已满。按纪律：不动手。`;
+    ? sig.map(s => {
+        const when = s.intraday ? `【${s.quoteTime} 盘中价，未收盘】` : "";
+        const roomTxt = s.roomBefore <= 0 ? "" : `本月已用 ${s.monthUsed}/${s.cap} 元，补完还剩 ${s.room} 元`;
+        const warn = s.intraday
+          ? " ⚠尾盘若拉回档位上方，这次会占掉该档，下次真跌破就不能补；想更稳等 14:50 确认。"
+          : "";
+        return `${when}${CFG.targets[s.key].label} 跌破 ${s.level}% 档，可补 ${s.amount} 元（${roomTxt}）${warn}`;
+      }).join("；")
+    : blocked.length
+      ? blocked.map(b => `${CFG.targets[b.key].label} 跌破 ${b.level}% 档，但本月 ${b.used}/${b.cap} 已满 —— 按纪律不补，等下月初额度重置。`).join("；")
+      : `${Object.keys(CFG.targets).length} 只都还在各自的档位上方。按纪律：不动手。`;
 
   const targetCards = Object.keys(CFG.targets).map(key => {
     const cur = dd(key), nx = nextLevel(key);
@@ -294,7 +317,14 @@ function pageHome() {
   const hasAmmo = CFG.ammo > 0;
   const ammoTxt = hasAmmo ? money(ammo.left) : "—";
 
+  const resetNotice = DATA.resetNotice
+    ? `<div class="card" style="border-left:4px solid var(--accent)">
+         <div class="tiny">${esc(DATA.resetNotice)}</div>
+         <button class="btn ghost" id="btn_dismissreset" style="margin-top:8px;padding:4px 10px;font-size:12px">知道了</button>
+       </div>` : "";
+
   return `
+  ${resetNotice}
   <div class="banner ${bannerCls}">
     <div class="t">${bannerT}</div>
     <div class="d">${bannerD}</div>
@@ -389,7 +419,6 @@ function pageLog() {
     <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">添加记录</button>
     <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
   </div>`;
-  if (!LOG.length) return form + `<div class="card"><div class="empty">还没有补仓记录。<br>在「档位」页点「记一笔」，或用上方表单手动添加。</div></div>`;
   const rows = LOG.slice().reverse().map((r, i) => {
     const tg = CFG.targets[r.target];
     const label = tg ? esc(tg.label) : "已删除标的";
@@ -402,10 +431,35 @@ function pageLog() {
     </tr>`;
   }).join("");
   const total = LOG.reduce((s, r) => s + r.amount, 0);
-  return form + `<div class="card">
-    <div class="h">补仓流水 · 共 ${LOG.length} 笔 / ${money(total)} 元</div>
-    <table><tr><th>日期</th><th>标的</th><th>金额</th><th></th></tr>${rows}</table>
+  const month = thisMonth();
+  const monthLogs = LOG.filter(r => (r.month || (r.date || "").slice(0, 7)) === month);
+  const monthCount = monthLogs.length;
+  const monthSum = monthLogs.reduce((s, r) => s + r.amount, 0);
+  const capMonth = Object.keys(CFG.targets).reduce((s, k) => s + CFG.targets[k].cap, 0);
+  const monthPct = capMonth > 0 ? Math.min(100, monthSum / capMonth * 100) : 0;
+
+  const summary = `<div class="card">
+    <div class="h">补仓账本</div>
+    <div class="row">
+      <div class="stat"><div class="k">本月补了</div><div class="v mono">${monthCount} 笔</div></div>
+      <div class="stat"><div class="k">本月花了</div><div class="v mono">${money(monthSum)}</div></div>
+    </div>
+    <div class="tiny" style="margin-top:8px">本月额度 ${money(monthSum)} / ${money(capMonth)} 元</div>
+    ${bar(monthPct, monthPct >= 100)}
+    <div class="row" style="margin-top:10px">
+      <div class="stat"><div class="k">累计笔数</div><div class="v mono">${LOG.length}</div></div>
+      <div class="stat"><div class="k">累计投入</div><div class="v mono">${money(total)}</div></div>
+    </div>
+    <div class="tiny" style="margin-top:10px">现在是<b>建仓期</b>，目标是把子弹按纪律分批投出去，不是止盈期。累计投入越多 ≠ 越该卖，只看档位和四类止盈信号。</div>
   </div>`;
+
+  const flow = LOG.length
+    ? `<div class="card">
+         <div class="h">补仓流水 · 共 ${LOG.length} 笔 / ${money(total)} 元</div>
+         <table><tr><th>日期</th><th>标的</th><th>金额</th><th></th></tr>${rows}</table>
+       </div>`
+    : `<div class="card"><div class="empty">还没有补仓记录。<br>在「档位」页点「记一笔」，或用上方表单手动添加。</div></div>`;
+  return form + summary + flow;
 }
 
 function pageRule() {
@@ -437,11 +491,15 @@ function pageRule() {
     </ul>
   </div>
   <div class="card">
-    <div class="h">止盈（现在不执行）</div>
-    <ul class="rules">
-      <li>只有四类信号才讨论：估值分位 ≥80% / 达年化目标 / 再平衡 / 买入逻辑破坏</li>
-      <li>建仓期只积累，不止盈</li>
-    </ul>
+    <div class="h">止盈信号 · 占位区 <span class="pill off">现在不执行</span></div>
+    <table>
+      <tr><th>信号</th><th>阈值</th><th>当前</th></tr>
+      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill off">未接入</span></td></tr>
+      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span class="pill off">未接入</span></td></tr>
+      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span class="pill off">未接入</span></td></tr>
+      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill off">未接入</span></td></tr>
+    </table>
+    <div class="tiny" style="margin-top:8px">四类信号任一出现才讨论止盈。现在是<b>建仓期</b>，此区只占位、不接数据、不触发任何操作 —— 只积累，不止盈。</div>
   </div>
   <div class="card">
     <div class="h">数据口径（锁死）</div>
@@ -628,6 +686,9 @@ document.getElementById("nav").addEventListener("click", e => {
 VIEW.addEventListener("click", e => {
   const t = e.target;
 
+  if (t.id === "btn_dismissreset") {
+    delete DATA.resetNotice; save(K_DATA, DATA); render(); return;
+  }
   if (t.id === "btn_save") {
     const asof = document.getElementById("f_asof").value.trim() || DATA.asOf;
     const vals = {};
