@@ -69,14 +69,23 @@ LOOKBACK = 252
 REBOUND = 1.0      # 反弹超过该档 1.00 个百分点 → 该档复活
 NEWHIGH = 0.20     # 回撤回落到 0.20% 以内 → 视为创新高，全档复位
 
-# 纳指双轨定投（取代 019172 旧手动档位）
-# 单轨=南方016452 每日10；回撤≥15% 开双轨（再加摩根019172 每日10，走子弹）；
-# 回撤≤10% 关双轨；10%–15% 为滞回带，维持原状态。
-# _price 由 52 周高算出；开关由飞飞本人在支付宝操作，脚本只算状态并推送提醒。
-DUAL = {
-    "key": "ndx", "label": "摩根纳斯达克100", "fund": "019172",
-    "openDD": 15, "closeDD": 10, "daily": 10, "source": "补仓子弹（余额宝）",
-}
+# 双轨定投（可多条）：某标的回撤深到 openDD 就开一笔额外每日定投，收窄到 closeDD 就关。
+# 每条按自己的 key 对应标的的指数回撤判断；滞回带维持原状态防来回抖。
+# 开关由飞飞本人在支付宝操作，脚本只算状态并推送提醒。
+DUALS = [
+    {
+        "key": "ndx", "label": "摩根纳斯达克100", "fund": "019172",
+        "baseLabel": "南方纳指100", "baseFund": "016452",
+        "openDD": 15, "closeDD": 10, "daily": 10, "source": "补仓子弹（余额宝）",
+    },
+]
+
+
+def dual_cfg(key):
+    for d in DUALS:
+        if d["key"] == key:
+            return d
+    return None
 
 
 def http_get(url, referer=None, timeout=25, tries=3):
@@ -299,29 +308,30 @@ def ensure(state, key):
     return st
 
 
-def dual_eval(cur_dd, prev_state):
+def dual_eval(cur_dd, prev_state, cfg):
     """滞回状态机：回撤≥openDD 开双轨；≤closeDD 关双轨；中间维持原状态。"""
     if cur_dd is None:
         return {"state": prev_state, "changed": False, "cur": None,
-                "should": "", "openDD": DUAL["openDD"], "closeDD": DUAL["closeDD"]}
-    if cur_dd >= DUAL["openDD"]:
+                "should": "", "openDD": cfg["openDD"], "closeDD": cfg["closeDD"], "cfg": cfg}
+    if cur_dd >= cfg["openDD"]:
         target, should = "double", "开双轨"
-    elif cur_dd <= DUAL["closeDD"]:
+    elif cur_dd <= cfg["closeDD"]:
         target, should = "single", "关双轨"
     else:
         target, should = prev_state, "维持%s" % ("双轨" if prev_state == "double" else "单轨")
     return {"state": target, "changed": target != prev_state, "cur": round(cur_dd, 2),
-            "should": should, "openDD": DUAL["openDD"], "closeDD": DUAL["closeDD"]}
+            "should": should, "openDD": cfg["openDD"], "closeDD": cfg["closeDD"], "cfg": cfg}
 
 
 def main():
     state = load_state()
     alerts, lines, warns, blocked = [], [], [], []
-    dual_cur_dd = None   # 纳指当前回撤，供循环外推进双轨状态
+    dual_cur_dds = {}   # 各双轨标的当前回撤，供循环外推进状态机
 
     for t in TARGETS:
         key = t["key"]
-        is_dual = (key == DUAL["key"])  # 纳指已改双轨定投，退出旧手动档位逻辑
+        dc = dual_cfg(key)          # 该标的若配了双轨，返回其配置；否则 None
+        is_dual = bool(dc)          # 配了双轨的标的不走手动档位，由状态机管
         st = ensure(state, key)
         if st["used_month"] != TODAY[:7]:
             st["used_month"] = TODAY[:7]
@@ -386,13 +396,20 @@ def main():
             "live": bool(live),
         }
 
-        # 纳指已改双轨定投：退出手动档位，只记录回撤供状态机推进
+        # 双轨标的：退出手动档位，只记录回撤供状态机推进
         if is_dual:
-            dual_cur_dd = dd
-            de = dual_eval(dd, (state.get("dual") or {}).get("state", "single"))
-            lines.append("| %s | %.2f%% | 双轨定投：%s（%s） | - | 开≥%d%% / 关≤%d%% |"
-                         % (t["label"], dd, "双轨" if de["state"] == "double" else "单轨",
-                            de["should"], DUAL["openDD"], DUAL["closeDD"]))
+            dual_cur_dds[key] = dd
+            # 旧格式迁移：state["dual"] → state["duals"][key]
+            if "duals" not in state or not isinstance(state.get("duals"), dict):
+                state["duals"] = {}
+            old = state.get("dual")
+            if old and isinstance(old, dict) and key not in state["duals"]:
+                state["duals"][key] = dict(old)
+            dst = state["duals"].setdefault(key, {"state": "single"})
+            de = dual_eval(dd, dst.get("state", "single"), dc)
+            lines.append("| %s | %.2f%% | 双轨定投(%s)：%s（%s） | - | 开≥%d%% / 关≤%d%% |"
+                         % (t["label"], dd, dc["fund"], "双轨" if de["state"] == "double" else "单轨",
+                            de["should"], dc["openDD"], dc["closeDD"]))
             continue
 
         # 创新高 → 全档复位
@@ -447,17 +464,23 @@ def main():
                     break
             lines.append("| %s | %.2f%% | 无信号 | - | %s |" % (t["label"], dd, gap_txt))
 
-    # 推进双轨状态机（循环外，已有纳指回撤）
-    dual_info = None
-    if dual_cur_dd is not None:
-        dprev = state.get("dual") or {"state": "single", "since": ""}
-        dual_info = dual_eval(dual_cur_dd, dprev.get("state", "single"))
-        if dual_info["changed"]:
-            dual_info["since"] = TODAY
-        else:
-            dual_info["since"] = dprev.get("since", "")
-        state["dual"] = {"state": dual_info["state"], "since": dual_info["since"],
-                         "dd": dual_info["cur"], "changed": dual_info["changed"]}
+    # 推进双轨状态机（循环外，逐条处理）
+    state.setdefault("duals", {})
+    dual_changes = []   # 本次发生切换的双轨，供报告/推送提醒
+    for d in DUALS:
+        key = d["key"]
+        if key not in dual_cur_dds:
+            continue
+        dprev = state["duals"].get(key) or {"state": "single", "since": ""}
+        di = dual_eval(dual_cur_dds[key], dprev.get("state", "single"), d)
+        di["since"] = TODAY if di["changed"] else dprev.get("since", "")
+        state["duals"][key] = {"state": di["state"], "since": di["since"],
+                               "dd": di["cur"], "changed": di["changed"]}
+        if di["changed"]:
+            dual_changes.append({"label": d["label"], "fund": d["fund"],
+                                 "daily": d["daily"], "source": d["source"],
+                                 "state": di["state"], "cur": di["cur"], "should": di["should"]})
+    state.pop("dual", None)   # 清掉旧格式字段
 
     state["lastRun"] = NOW.strftime("%Y-%m-%d %H:%M:%S")
     if alerts:
@@ -488,13 +511,13 @@ def main():
             head += "- %s 跌破 %d%% 档（回撤 %.2f%%），本月 %d/%d 已满，不补。\n" % (
                 b["label"], b["level"], b["dd"], b["used"], b["cap"])
         head += "\n"
-    if dual_info and dual_info["changed"]:
-        head += ("**纳指双轨状态切换：%s** —— 回撤 %.2f%%，%s。请去支付宝%s（%s 每日 %d 元，走%s）；"
+    for dc in dual_changes:
+        head += ("**%s 双轨状态切换：%s** —— 回撤 %.2f%%，%s。请去支付宝%s（%s 每日 %d 元，走%s）；"
                  "处理完在工作台点确认。\n\n"
-                 % ("双轨" if dual_info["state"] == "double" else "单轨",
-                    dual_info["cur"], dual_info["should"],
-                    "开启" if dual_info["state"] == "double" else "暂停",
-                    DUAL["fund"], DUAL["daily"], DUAL["source"]))
+                 % (dc["label"], "双轨" if dc["state"] == "double" else "单轨",
+                    dc["cur"], dc["should"],
+                    "开启" if dc["state"] == "double" else "暂停",
+                    dc["fund"], dc["daily"], dc["source"]))
 
     table = "| 标的 | 当前回撤 | 状态 | 该补 | 备注 |\n|---|---|---|---|---|\n" + "\n".join(lines) + "\n"
     foot = "\n以上为个人纪律执行提醒与信息整理，不构成投资建议，市场有风险，投资需谨慎。\n"
@@ -513,34 +536,36 @@ def main():
     # DAILY_BRIEF 由 workflow 在 14:50 那次 cron 传入；14:25 那次不传，只在有信号时推。
     # 若当天已推过补仓信号，日报跳过，避免"日报无信号"和补仓信号自相矛盾。
     daily = os.environ.get("DAILY_BRIEF") == "1" and state.get("lastSignalDate") != TODAY
-    dual_changed = bool(dual_info and dual_info["changed"])
-    should_push = (bool(alerts) or bool(blocked) or dual_changed or daily
+    should_push = (bool(alerts) or bool(blocked) or bool(dual_changes) or daily
                    or os.environ.get("ALWAYS_NOTIFY") == "1")
     if should_push:
-        push(push_title(alerts, blocked, daily, dual_info),
-             push_body(alerts, state, warns, blocked, daily, dual_info))
+        push(push_title(alerts, blocked, daily, dual_changes),
+             push_body(alerts, state, warns, blocked, daily, dual_changes))
     return 0
 
 
-def push_title(alerts, blocked=None, daily=False, dual_info=None):
+def push_title(alerts, blocked=None, daily=False, dual_changes=None):
     blocked = blocked or []
+    dual_changes = dual_changes or []
     if alerts:
         t = "需要补仓：" + "、".join("%s %d元" % (a["label"], a["amount"]) for a in alerts)
         return t[:32]
     if blocked:
         return ("跌破但额度已满：" + "、".join(b["label"] for b in blocked))[:32]
-    if dual_info and dual_info["changed"]:
-        return ("纳指改%s：去支付宝%s摩根" % (
-            "双轨" if dual_info["state"] == "double" else "单轨",
-            "开" if dual_info["state"] == "double" else "停"))[:32]
+    if dual_changes:
+        d = dual_changes[0]
+        return ("%s改%s：去支付宝%s" % (
+            d["fund"], "双轨" if d["state"] == "double" else "单轨",
+            "开" if d["state"] == "double" else "停"))[:32]
     if daily:
         return "定投日报 %s：今日无信号" % NOW.strftime("%m-%d")
     return "定投检查 %s：今日无信号" % NOW.strftime("%m-%d")
 
 
-def push_body(alerts, state, warns, blocked=None, daily=False, dual_info=None):
+def push_body(alerts, state, warns, blocked=None, daily=False, dual_changes=None):
     """手机上看的一段话，不搬表格。"""
     blocked = blocked or []
+    dual_changes = dual_changes or []
     out = []
     if alerts:
         out.append("## 今天要补")
@@ -571,15 +596,15 @@ def push_body(alerts, state, warns, blocked=None, daily=False, dual_info=None):
         out.append("")
         out.append("按纪律：不动手，明天再看。")
 
-    if dual_info and dual_info["changed"]:
+    for dc in dual_changes:
         out.append("")
-        out.append("## 纳指双轨：请去支付宝处理")
+        out.append("## %s 双轨：请去支付宝处理" % dc["fund"])
         out.append("")
         out.append("回撤 %.2f%%，%s → **%s**。%s %s（每日 %d 元，走%s）。处理完在工作台点确认。"
-                   % (dual_info["cur"], dual_info["should"],
-                      "双轨" if dual_info["state"] == "double" else "单轨",
-                      "开启" if dual_info["state"] == "double" else "暂停",
-                      DUAL["fund"], DUAL["daily"], DUAL["source"]))
+                   % (dc["cur"], dc["should"],
+                      "双轨" if dc["state"] == "double" else "单轨",
+                      "开启" if dc["state"] == "double" else "暂停",
+                      dc["fund"], dc["daily"], dc["source"]))
 
     out.append("")
     out.append("---")
@@ -592,13 +617,14 @@ def push_body(alerts, state, warns, blocked=None, daily=False, dual_info=None):
             out.append("- %s（%s）：今天没取到数" % (t["label"], t["fund"]))
             continue
         tail = ""
-        if t["key"] == DUAL["key"]:
-            dstate = (state.get("dual") or {}).get("state", "single")
+        dc = dual_cfg(t["key"])
+        if dc:
+            dstate = (state.get("duals", {}).get(t["key"]) or {}).get("state", "single")
             hi = snap["high"]
-            open_price = hi * (1 - DUAL["openDD"] / 100.0)
-            close_price = hi * (1 - DUAL["closeDD"] / 100.0)
-            tail = ("双轨定投：当前%s；开轨线 %.0f（还需跌 %.2f%%），关轨线 %.0f（还需涨 %.2f%%）"
-                    % ("双轨" if dstate == "double" else "单轨",
+            open_price = hi * (1 - dc["openDD"] / 100.0)
+            close_price = hi * (1 - dc["closeDD"] / 100.0)
+            tail = ("%s 双轨定投：当前%s；开轨线 %.0f（还需跌 %.2f%%），关轨线 %.0f（还需涨 %.2f%%）"
+                    % (dc["fund"], "双轨" if dstate == "double" else "单轨",
                        open_price, (snap["close"] - open_price) / snap["close"] * 100.0,
                        close_price, (close_price - snap["close"]) / snap["close"] * 100.0))
         else:
@@ -621,7 +647,7 @@ def push_body(alerts, state, warns, blocked=None, daily=False, dual_info=None):
     tstate = state.get("targets") or {}
     cap_txt = []
     for t in TARGETS:
-        if t["key"] == DUAL["key"]:
+        if dual_cfg(t["key"]):
             continue
         st = tstate.get(t["key"]) or {}
         cap_txt.append("%s %d/%d" % (t["label"], st.get("used", 0), t["cap"]))
