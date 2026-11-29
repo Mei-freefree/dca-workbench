@@ -595,6 +595,7 @@ function pageLog() {
     <div class="field"><label>标的</label><select id="m_target" class="inp">${opts}</select></div>
     <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="如 30（留空=手动补）"></div>
     <div class="field"><label>金额</label><input id="m_amount" class="inp" type="number" inputmode="decimal" placeholder="如 200"></div>
+    <div class="field"><label>买入净值</label><input id="m_nav" class="inp" type="number" inputmode="decimal" step="0.0001" placeholder="如 1.0894（可留空）"></div>
     <div class="field"><label>日期</label><input id="m_date" class="inp" type="date" value="${DATA.asOf || ""}"></div>
     <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">${editing ? "保存修改" : "添加记录"}</button>
     <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
@@ -604,10 +605,11 @@ function pageLog() {
     const tg = CFG.targets[r.target];
     const label = tg ? esc(tg.label) : "已删除标的";
     const lvl = (r.level != null ? r.level + "% 档" : "手动补");
+    const navTxt = r.buyNav != null ? `<br><span class="tiny">净值 ${r.buyNav}</span>` : "";
     const isEditing = EDITING_LOG === idx;
     return `<tr>
       <td>${esc(r.date || "")}</td>
-      <td>${label}<br><span class="tiny">${lvl}</span></td>
+      <td>${label}<br><span class="tiny">${lvl}</span>${navTxt}</td>
       <td class="mono">${r.amount}</td>
       <td style="text-align:right;white-space:nowrap">
         <button class="btn ghost" data-edit="${idx}" ${isEditing ? "disabled" : ""} style="padding:3px 7px;font-size:11px">改</button>
@@ -689,15 +691,26 @@ function pageRule() {
     </ul>
   </div>
   <div class="card">
-    <div class="h">止盈信号 · 已启用</div>
+    <div class="h">止盈信号 · 参考提醒 <span class="pill off">不自动触发</span></div>
     <table>
       <tr><th>信号</th><th>阈值</th><th>当前</th></tr>
-      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill ${(CFG.peval||0) >= 80 ? 'warn' : 'ok'}">${(CFG.peval||0) >= 80 ? '已触发' : '未达标'}</span></td></tr>
-      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span class="pill ${(CFG.pyield||0) >= (CFG.targetAnnualYield||0) ? 'warn' : 'ok'}">${(CFG.pyield||0) >= (CFG.targetAnnualYield||0) ? '已触发' : '未达标'}</span></td></tr>
-      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span class="pill ${CFG.prebalance ? 'warn' : 'ok'}">${CFG.prebalance ? '已触发' : '正常'}</span></td></tr>
-      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill ${CFG.plogic ? 'warn' : 'ok'}">${CFG.plogic ? '已检测到异常' : '正常'}</span></td></tr>
+      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill off">未接入</span></td></tr>
+      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span class="pill off">自己算</span></td></tr>
+      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span class="pill off">自己看</span></td></tr>
+      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill off">人工判断</span></td></tr>
     </table>
-    <div class="tiny" style="margin-top:8px">四类信号任一触发则建议考虑止盈。<b>备注</b>：此功能已启用，但仍建议在风险可控范围内操作，且买入逻辑破坏需要人工复核。若四类信号均未触发，继续持有为主。</div>
+    ${(() => {
+      const navs = DATA.navs || {};
+      const items = CFG.funds.map(f => {
+        const n = navs[f.code];
+        const dwjz = n && n.dwjz != null ? Number(n.dwjz).toFixed(4) : "—";
+        const d = n && n.jzrq ? new Date(n.jzrq).toLocaleDateString("zh-CN") : "";
+        return `<tr><td>${esc(f.name)}<br><span class="tiny">${esc(f.code)}</span></td><td class="mono">${dwjz}</td><td class="tiny">${d}</td></tr>`;
+      }).join("");
+      return `<div class="h" style="margin-top:12px">基金最新净值（每日更新）</div>
+      <table><tr><th>基金</th><th>单位净值</th><th>净值日期</th></tr>${items}</table>`;
+    })()}
+    <div class="tiny" style="margin-top:8px">现在是<b>建仓期</b>：四类止盈信号暂不自动触发，只作参考。上方列出各基金最新单位净值，供你对照「记录」页填的买入净值估算收益。是否止盈由你结合支付宝实际盈亏判断。</div>
   </div>
   <div class="card">
     <div class="h">数据口径（锁死）</div>
@@ -892,6 +905,7 @@ function render() {
     setField("m_target", er.target);
     setField("m_level", er.level != null ? String(er.level) : "");
     setField("m_amount", String(er.amount));
+    setField("m_nav", er.buyNav != null ? String(er.buyNav) : "");
     setField("m_date", er.date || "");
   } else if (TAB === "log" && NEWLOG_PREFILL) {
     /* 从档位页「记一笔」跳来：预填标的/档位/金额，日期留空让你先改成实际補仓日 */
@@ -1038,13 +1052,17 @@ VIEW.addEventListener("click", e => {
     const key = document.getElementById("m_target").value;
     const lvRaw = document.getElementById("m_level").value.trim();
     const amt = Number(document.getElementById("m_amount").value);
+    const navEl = document.getElementById("m_nav");
+    const navRaw = navEl ? navEl.value.trim() : "";
+    const buyNav = navRaw === "" ? null : Number(navRaw);
     const date = document.getElementById("m_date").value.trim() || DATA.asOf;
     const msg = document.getElementById("addlogmsg");
     if (!key || !(key in CFG.targets)) { msg.textContent = "请先选标的"; return; }
     if (!isFinite(amt) || amt <= 0) { msg.textContent = "金额要填大于 0 的数字"; return; }
     const lv = lvRaw === "" ? null : Number(lvRaw);
     if (lv != null && !isFinite(lv)) { msg.textContent = "档位要填数字，或留空"; return; }
-    const rec = { target: key, level: lv, amount: amt, month: date.slice(0, 7), date };
+    if (buyNav != null && (!isFinite(buyNav) || buyNav <= 0)) { msg.textContent = "买入净值要填大于 0 的数字，或留空"; return; }
+    const rec = { target: key, level: lv, amount: amt, buyNav, month: date.slice(0, 7), date };
     if (EDITING_LOG != null && LOG[EDITING_LOG]) {
       /* 编辑：先回退旧记录的额度/档位贡献，再写入新值并重算 */
       revertLog(LOG[EDITING_LOG]);
@@ -1112,6 +1130,7 @@ function applyAutoData(auto) {
   DATA.usedMonth = (auto.asOf || DATA.asOf).slice(0, 7);
   DATA.src = "auto";
   DATA.generated = auto.generated || "";
+  if (auto.navs) DATA.navs = auto.navs;   // 基金单位净值（路线A：页面显示+止盈参考）
   save(K_DATA, DATA);
   render();
   return true;
