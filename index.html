@@ -105,6 +105,7 @@ details summary::-webkit-details-marker{display:none}
 const CFG = {
   totalAssets: 0,
   monthlyDCA: 672,
+  monthlyDCAAuto: true, // 月定投默认＝基金月折算合计；可手动关掉改用自己填的数
   ammo: 0,             // 纯补仓子弹（第一次打开请到「设置」填自己的数）
   emergency: 0,        // 微信应急金，独立
   funds: [
@@ -178,6 +179,24 @@ const fmt2 = n => (Math.round(n * 100) / 100).toFixed(2);
 const money = n => n.toLocaleString("zh-CN");
 const thisMonth = () => DATA.asOf.slice(0, 7);
 
+/* 定投联动 ①：频率 → 月折算（每日×21、每周×4.33，已验证能复现 210/108/65） */
+function perMonthFromFreq(freq) {
+  const s = String(freq || "");
+  const m = s.match(/([\d.]+)/);
+  if (!m) return 0;
+  const n = parseFloat(m[1]);
+  if (!isFinite(n)) return 0;
+  if (/每日|每天|daily/i.test(s)) return Math.round(n * 21);
+  if (/每周|weekly/i.test(s)) return Math.round(n * 4.33);
+  if (/每月|monthly/i.test(s)) return Math.round(n);
+  return Math.round(n * 4.33); // 认不出就按每周估
+}
+/* 定投联动 ②：月定投默认＝基金月折算合计；手动关掉后用自己填的数 */
+function monthlyDCA() {
+  if (CFG.monthlyDCAAuto === false) return CFG.monthlyDCA || 0;
+  return CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
+}
+
 function usedThisMonth(key) {
   if (DATA.usedMonth !== thisMonth()) {           // 跨月自动重置
     const oldMonth = DATA.usedMonth;
@@ -238,13 +257,20 @@ function dualEval() {
   const closePrice = high * (1 - c.closeDD / 100);
   let target = DATA.dual.state;
   let should = "";
-  if (cur >= c.openDD) { target = "double"; should = "开双轨"; }
-  else if (cur <= c.closeDD) { target = "single"; should = "关双轨"; }
-  // 中间滞回带：维持原状态
+  // 手动覆盖：以支付宝实际操作为准，状态机不再自动翻转
+  if (DATA.dual.manual) {
+    target = DATA.dual.manual;
+    should = "手动指定";
+  } else {
+    if (cur >= c.openDD) { target = "double"; should = "开双轨"; }
+    else if (cur <= c.closeDD) { target = "single"; should = "关双轨"; }
+    // 中间滞回带：维持原状态
+  }
   const changed = target !== DATA.dual.state;
   return {
     cur, state: target, prev: DATA.dual.state, should, changed,
-    openDD: c.openDD, closeDD: c.closeDD, openPrice, closePrice
+    openDD: c.openDD, closeDD: c.closeDD, openPrice, closePrice,
+    manual: !!DATA.dual.manual
   };
 }
 /* 依据当前回撤推进状态并持久化；返回双轨评估对象 */
@@ -261,6 +287,13 @@ function dualSync() {
 }
 function dualAck() { // 用户点「已在支付宝处理」
   DATA.dual.changed = false; save(K_DATA, DATA);
+}
+/* 手动指定轨道：记下用户口径，锁定状态机不再自动翻转；同时清掉待办提醒 */
+function dualSetManual(state) {
+  DATA.dual.manual = state;       // "single" | "double" | null(恢复自动)
+  DATA.dual.state = state || DATA.dual.state;
+  DATA.dual.changed = false;
+  save(K_DATA, DATA);
 }
 
 /* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
@@ -400,7 +433,7 @@ function pageHome() {
   </div>
   <div class="row" style="margin-bottom:12px">
     <div class="stat"><div class="k">总资产</div><div class="v mono">${assetsTxt}</div></div>
-    <div class="stat"><div class="k">月定投</div><div class="v mono">${CFG.monthlyDCA}</div></div>
+    <div class="stat"><div class="k">月定投</div><div class="v mono">${monthlyDCA()}${CFG.monthlyDCAAuto === false ? ' <span class="tiny">(手动)</span>' : ''}</div></div>
     <div class="stat"><div class="k">弹药</div><div class="v mono">${ammoTxt}</div></div>
   </div>
   ${targetCards}
@@ -462,6 +495,18 @@ function pageLadder() {
         <div class="tiny" style="margin-top:8px">
           单轨：南方016452 每日10 · 双轨：再加摩根${esc(c.fund)} 每日10（走${esc(c.source)}）· 共20/日。<br>
           10%–15% 之间是滞回带，维持当前轨道不变，防来回开关。
+        </div>
+        <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)">
+          <div class="tiny" style="margin-bottom:6px">
+            页面轨道：当前按<span class="mono">${de.manual ? "手动指定" : "回撤自动"}</span>判断
+            ${de.manual ? '· <span class="pill warn">已锁定，状态机不再自动翻转</span>' : ''}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn ${!de.manual && de.state === "single" ? "" : "ghost"}" data-dualset="single" style="padding:4px 10px;font-size:12px">单轨</button>
+            <button class="btn ${!de.manual && de.state === "double" ? "" : "ghost"}" data-dualset="double" style="padding:4px 10px;font-size:12px">双轨</button>
+            <button class="btn ${de.manual ? "" : "ghost"}" data-dualset="auto" style="padding:4px 10px;font-size:12px">恢复自动</button>
+          </div>
+          <div class="tiny" style="margin-top:6px">手动切换只改页面显示口径；实际开/停摩根仍需你在支付宝操作。</div>
         </div>
       </div>`;
     }
@@ -644,12 +689,18 @@ function collectCfg() {
     if (isFinite(v)) CFG[inp.dataset.cf] = v;
   });
   const frows = [...document.querySelectorAll('[data-kind="fund"]')];
-  if (frows.length) CFG.funds = frows.map(r => ({
-    name: q(r, '[data-f="name"]').value.trim(),
-    code: q(r, '[data-f="code"]').value.trim(),
-    freq: q(r, '[data-f="freq"]').value.trim(),
-    perMonth: parseFloat(q(r, '[data-f="perMonth"]').value) || 0
-  }));
+  if (frows.length) CFG.funds = frows.map(r => {
+    const freq = q(r, '[data-f="freq"]').value.trim();
+    return {
+      name: q(r, '[data-f="name"]').value.trim(),
+      code: q(r, '[data-f="code"]').value.trim(),
+      freq: freq,
+      perMonth: perMonthFromFreq(freq)   // 频率→月折算自动联动
+    };
+  });
+  // 月定投：自动/手动开关
+  const autoEl = document.getElementById("cf_monthlyDCAAuto");
+  if (autoEl) CFG.monthlyDCAAuto = autoEl.checked;
   document.querySelectorAll("[data-target]").forEach(card => {
     const key = card.dataset.target, t = CFG.targets[key];
     if (!t) return;
@@ -670,7 +721,7 @@ function pageSettings() {
       <td><input class="inp" data-f="name" value="${esc(f.name)}"></td>
       <td><input class="inp" data-f="code" value="${esc(f.code)}" style="width:70px"></td>
       <td><input class="inp" data-f="freq" value="${esc(f.freq)}" style="width:62px"></td>
-      <td><input class="inp" data-f="perMonth" value="${f.perMonth}" style="width:50px"></td>
+      <td class="mono" title="由频率自动折算（每日×21、每周×4.33）">${perMonthFromFreq(f.freq)}</td>
       <td style="text-align:right"><button class="btn ghost" data-delfund="${i}" style="padding:3px 8px;font-size:12px">删</button></td>
     </tr>`).join("");
 
@@ -701,7 +752,13 @@ function pageSettings() {
   <div class="card">
     <div class="h">基础数字</div>
     <div class="field"><label>总资产(元)</label><input class="inp" data-cf="totalAssets" value="${CFG.totalAssets}"></div>
-    <div class="field"><label>月定投(元)</label><input class="inp" data-cf="monthlyDCA" value="${CFG.monthlyDCA}"></div>
+    <div class="field"><label>月定投(元)</label>
+      <input class="inp" data-cf="monthlyDCA" value="${CFG.monthlyDCA}" ${CFG.monthlyDCAAuto === false ? "" : "disabled"}>
+      <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px">
+        <input type="checkbox" id="cf_monthlyDCAAuto" ${CFG.monthlyDCAAuto === false ? "" : "checked"}> 自动＝基金合计（当前 ${CFG.funds.reduce((s,f)=>s+(Number(f.perMonth)||0),0)} 元）
+      </label>
+      <div class="tiny" style="margin-top:4px">勾选＝自动汇总（改基金后跟着变）；取消勾选＝用上面手填的数。</div>
+    </div>
     <div class="field"><label>弹药(元)</label><input class="inp" data-cf="ammo" value="${CFG.ammo}"></div>
     <div class="field"><label>应急金(元)</label><input class="inp" data-cf="emergency" value="${CFG.emergency}"></div>
   </div>
@@ -803,6 +860,12 @@ VIEW.addEventListener("click", e => {
   }
   if (t.id === "btn_dualack") {
     dualAck(); render(); return;
+  }
+  const dualBtn = t.closest("[data-dualset]");
+  if (dualBtn) {
+    const v = dualBtn.dataset.dualset;
+    dualSetManual(v === "auto" ? null : v);
+    render(); return;
   }
   if (t.id === "btn_save") {
     const asof = document.getElementById("f_asof").value.trim() || DATA.asOf;
