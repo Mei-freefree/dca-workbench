@@ -158,6 +158,8 @@ let DATA = load(K_DATA, DEFAULT_DATA);
 /* 过滤历史残留的坏记录：缺标的/金额无效的直接丢掉，避免记录页渲染崩溃 */
 let LOG  = (load(K_LOG, []) || []).filter(r =>
   r && typeof r === "object" && r.target && isFinite(r.amount));
+let EDITING_LOG = null;   // 正在编辑的记录在 LOG 里的真实下标；null 表示没在编辑
+let NEWLOG_PREFILL = null; // 从档位页「记一笔」跳来时预填 {key,lv,amt}，让用户先改日期再添加
 
 /* 用户改过的规则（基金列表、档位、弹药…）存在本机，加载时覆盖默认值 */
 const K_CFG = "dca.cfg.v2";
@@ -296,14 +298,12 @@ function dualSetManual(state) {
   save(K_DATA, DATA);
 }
 
-/* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
-function addLog(rec) {
-  LOG.push(rec);
-  save(K_LOG, LOG);
+/* 一条记录对「本月额度 / 已消化档位」的贡献：新增与编辑保存后都要调用 */
+function applyLogContribution(rec) {
   const k = rec.target;
   if (k && (k in CFG.targets)) {
     DATA.used = DATA.used || {};
-    DATA.used[k] = (DATA.used[k] || 0) + rec.amount;
+    DATA.used[k] = (DATA.used[k] || 0) + (rec.amount || 0);
     if (rec.level != null) {
       DATA.consumed = DATA.consumed || {};
       if (!DATA.consumed[k]) DATA.consumed[k] = [];
@@ -311,6 +311,25 @@ function addLog(rec) {
     }
     save(K_DATA, DATA);
   }
+}
+/* 回退一条记录的贡献：删记录、编辑前都要调用，保证账实一致 */
+function revertLog(rec) {
+  if (!rec) return;
+  const k = rec.target;
+  if (k && (k in CFG.targets)) {
+    DATA.used = DATA.used || {};
+    DATA.used[k] = Math.max(0, (DATA.used[k] || 0) - (rec.amount || 0));
+    if (rec.level != null && DATA.consumed && DATA.consumed[k]) {
+      DATA.consumed[k] = DATA.consumed[k].filter(x => x !== rec.level);
+    }
+    save(K_DATA, DATA);
+  }
+}
+/* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
+function addLog(rec) {
+  LOG.push(rec);
+  save(K_LOG, LOG);
+  applyLogContribution(rec);
 }
 
 /* ============ 5. 小组件 ============ */
@@ -550,25 +569,32 @@ function pageLadder() {
 function pageLog() {
   const opts = Object.keys(CFG.targets)
     .map(k => `<option value="${k}">${esc(CFG.targets[k].label)}</option>`).join("");
+  const editing = EDITING_LOG != null && LOG[EDITING_LOG];
+  const er = editing ? LOG[EDITING_LOG] : null;
   const form = `<div class="card">
-    <div class="h">手动记一笔</div>
-    <div class="tiny" style="margin-bottom:10px">补仓后记这里：会自动累加本月额度、消化对应档位。</div>
+    <div class="h">${editing ? "编辑记录" : "手动记一笔"}${editing ? ' <button class="btn ghost" id="btn_canceledit" style="padding:2px 8px;font-size:11px;margin-left:6px">取消编辑</button>' : ""}</div>
+    <div class="tiny" style="margin-bottom:10px">${editing ? "改完点保存：日期、金额、档位都能改，额度与档位会自动重算。" : "补仓后记这里：会自动累加本月额度、消化对应档位。历史补仓可改日期金额。"}</div>
     <div class="field"><label>标的</label><select id="m_target" class="inp">${opts}</select></div>
-    <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="如 30"></div>
+    <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="如 30（留空=手动补）"></div>
     <div class="field"><label>金额</label><input id="m_amount" class="inp" type="number" inputmode="decimal" placeholder="如 200"></div>
     <div class="field"><label>日期</label><input id="m_date" class="inp" type="date" value="${DATA.asOf || ""}"></div>
-    <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">添加记录</button>
+    <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">${editing ? "保存修改" : "添加记录"}</button>
     <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
   </div>`;
   const rows = LOG.slice().reverse().map((r, i) => {
+    const idx = LOG.length - 1 - i;
     const tg = CFG.targets[r.target];
     const label = tg ? esc(tg.label) : "已删除标的";
     const lvl = (r.level != null ? r.level + "% 档" : "手动补");
+    const isEditing = EDITING_LOG === idx;
     return `<tr>
       <td>${esc(r.date || "")}</td>
       <td>${label}<br><span class="tiny">${lvl}</span></td>
       <td class="mono">${r.amount}</td>
-      <td style="text-align:right"><button class="btn ghost" data-del="${LOG.length - 1 - i}">删</button></td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="btn ghost" data-edit="${idx}" ${isEditing ? "disabled" : ""} style="padding:3px 7px;font-size:11px">改</button>
+        <button class="btn ghost" data-del="${idx}" style="padding:3px 7px;font-size:11px">删</button>
+      </td>
     </tr>`;
   }).join("");
   const total = LOG.reduce((s, r) => s + r.amount, 0);
@@ -841,6 +867,24 @@ function render() {
   if (CFG.dual && DATA.src) dualSync();
   VIEW.innerHTML = PAGES[TAB]();
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === TAB));
+  /* 编辑记录时回填表单（innerHTML 里的初值要在渲染后设） */
+  const setField = (id, v) => { const e = document.getElementById(id); if (e) e.value = v; };
+  if (TAB === "log" && EDITING_LOG != null && LOG[EDITING_LOG]) {
+    const er = LOG[EDITING_LOG];
+    setField("m_target", er.target);
+    setField("m_level", er.level != null ? String(er.level) : "");
+    setField("m_amount", String(er.amount));
+    setField("m_date", er.date || "");
+  } else if (TAB === "log" && NEWLOG_PREFILL) {
+    /* 从档位页「记一笔」跳来：预填标的/档位/金额，日期留空让你先改成实际補仓日 */
+    setField("m_target", NEWLOG_PREFILL.key);
+    setField("m_level", NEWLOG_PREFILL.lv != null ? String(NEWLOG_PREFILL.lv) : "");
+    setField("m_amount", String(NEWLOG_PREFILL.amt));
+    setField("m_date", DATA.asOf || "");
+    NEWLOG_PREFILL = null;
+    const hint = document.getElementById("addlogmsg");
+    if (hint) hint.textContent = "历史补仓请把日期改成实际买入那天，再点添加。";
+  }
   updateModeInfo();
   window.scrollTo(0, 0);
 }
@@ -948,6 +992,7 @@ VIEW.addEventListener("click", e => {
     /* 连带清理该标的的记录与额度桶，避免流水里留下悬空记录 */
     LOG = LOG.filter(r => r.target !== dk);
     save(K_LOG, LOG);
+    EDITING_LOG = null;   // 下标可能已失效，退出编辑态
     if (DATA.used) delete DATA.used[dk];
     if (DATA.consumed) delete DATA.consumed[dk];
     saveCfg(); save(K_DATA, DATA); render(); return;
@@ -959,6 +1004,9 @@ VIEW.addEventListener("click", e => {
     ensureData(); saveCfg(); save(K_DATA, DATA); render(); return;
   }
 
+  if (t.id === "btn_canceledit") {
+    EDITING_LOG = null; render(); return;
+  }
   if (t.id === "btn_addlog") {
     const key = document.getElementById("m_target").value;
     const lvRaw = document.getElementById("m_level").value.trim();
@@ -969,15 +1017,34 @@ VIEW.addEventListener("click", e => {
     if (!isFinite(amt) || amt <= 0) { msg.textContent = "金额要填大于 0 的数字"; return; }
     const lv = lvRaw === "" ? null : Number(lvRaw);
     if (lv != null && !isFinite(lv)) { msg.textContent = "档位要填数字，或留空"; return; }
-    addLog({ target: key, level: lv, amount: amt, month: date.slice(0, 7), date });
+    const rec = { target: key, level: lv, amount: amt, month: date.slice(0, 7), date };
+    if (EDITING_LOG != null && LOG[EDITING_LOG]) {
+      /* 编辑：先回退旧记录的额度/档位贡献，再写入新值并重算 */
+      revertLog(LOG[EDITING_LOG]);
+      LOG[EDITING_LOG] = rec;
+      save(K_LOG, LOG);
+      applyLogContribution(rec);
+      EDITING_LOG = null;
+      render();
+      const m2 = document.getElementById("addlogmsg");
+      if (m2) m2.textContent = "已修改：" + CFG.targets[key].label + " " + money(amt) + " 元 · " + date;
+      return;
+    }
+    addLog(rec);
     render();
     const m2 = document.getElementById("addlogmsg");
     if (m2) m2.textContent = "已添加：" + CFG.targets[key].label + " " + money(amt) + " 元";
     return;
   }
+  if (t.dataset.edit != null) {
+    EDITING_LOG = Number(t.dataset.edit);
+    render(); return;
+  }
   if (t.dataset.log) {
-    const key = t.dataset.log, lv = Number(t.dataset.lv), amt = Number(t.dataset.amt);
-    addLog({ target: key, level: lv, amount: amt, month: thisMonth(), date: DATA.asOf });
+    /* 跳到记录页表单并预填，让用户在添加前先改日期/金额（历史补仓常见） */
+    NEWLOG_PREFILL = { key: t.dataset.log, lv: Number(t.dataset.lv), amt: Number(t.dataset.amt) };
+    EDITING_LOG = null;
+    TAB = "log";
     render(); return;
   }
   if (t.dataset.reset) {
@@ -989,16 +1056,11 @@ VIEW.addEventListener("click", e => {
     const idx = Number(t.dataset.del);
     if (idx >= 0 && idx < LOG.length) {
       /* 删记录时把当初累加的额度与消化的档位一并回退，保持账实一致 */
-      const r = LOG[idx];
-      if (r && r.target && (r.target in CFG.targets)) {
-        DATA.used = DATA.used || {};
-        DATA.used[r.target] = Math.max(0, (DATA.used[r.target] || 0) - r.amount);
-        if (r.level != null && DATA.consumed && DATA.consumed[r.target]) {
-          DATA.consumed[r.target] = DATA.consumed[r.target].filter(x => x !== r.level);
-        }
-        save(K_DATA, DATA);
-      }
-      LOG.splice(idx, 1); save(K_LOG, LOG); render();
+      revertLog(LOG[idx]);
+      LOG.splice(idx, 1); save(K_LOG, LOG);
+      if (EDITING_LOG === idx) EDITING_LOG = null;
+      else if (EDITING_LOG != null && EDITING_LOG > idx) EDITING_LOG--;
+      render();
     }
   }
 });
