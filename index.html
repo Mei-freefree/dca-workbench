@@ -808,11 +808,13 @@ function collectCfg() {
   const frows = [...document.querySelectorAll('[data-kind="fund"]')];
   if (frows.length) CFG.funds = frows.map(r => {
     const freq = q(r, '[data-f="freq"]').value.trim();
+    const pmEl = q(r, '[data-f="perMonth"]');
+    const pmManual = pmEl ? parseFloat(pmEl.value) : NaN;
     return {
       name: q(r, '[data-f="name"]').value.trim(),
       code: q(r, '[data-f="code"]').value.trim(),
       freq: freq,
-      perMonth: perMonthFromFreq(freq)   // 频率→月折算自动联动
+      perMonth: isFinite(pmManual) ? pmManual : perMonthFromFreq(freq)  // 手动金额优先，留空才按频率折算
     };
   });
   // 月定投：自动/手动开关
@@ -854,7 +856,7 @@ function pageSettings() {
       <td><input class="inp" data-f="name" value="${esc(f.name)}"></td>
       <td><input class="inp" data-f="code" value="${esc(f.code)}" style="width:70px"></td>
       <td><input class="inp" data-f="freq" value="${esc(f.freq)}" style="width:62px"></td>
-      <td class="mono" title="由频率自动折算（每日×21、每周×4.33）">${perMonthFromFreq(f.freq)}</td>
+      <td><input class="inp mono" data-f="perMonth" value="${f.perMonth}" style="width:56px" title="月投入金额，可直接改"></td>
       <td style="text-align:right"><button class="btn ghost" data-delfund="${i}" style="padding:3px 8px;font-size:12px">删</button></td>
     </tr>`).join("");
 
@@ -898,12 +900,12 @@ function pageSettings() {
   <div class="card">
     <div class="h">基础数字</div>
     <div class="field"><label>总资产(元)</label><input class="inp" data-cf="totalAssets" value="${CFG.totalAssets}"></div>
-    <div class="field"><label>月定投(元)</label>
-      <input class="inp" data-cf="monthlyDCA" value="${CFG.monthlyDCA}" ${CFG.monthlyDCAAuto === false ? "" : "disabled"}>
+    <div class="field"><label>月定投(元) · 可直接改</label>
+      <input class="inp" id="cf_monthlyDCA" data-cf="monthlyDCA" value="${CFG.monthlyDCA}">
       <label style="display:flex;align-items:center;gap:6px;margin-top:6px;font-size:12px">
         <input type="checkbox" id="cf_monthlyDCAAuto" ${CFG.monthlyDCAAuto === false ? "" : "checked"}> 自动＝基金合计（当前 ${CFG.funds.reduce((s,f)=>s+(Number(f.perMonth)||0),0)} 元）
       </label>
-      <div class="tiny" style="margin-top:4px">勾选＝自动汇总（改基金后跟着变）；取消勾选＝用上面手填的数。</div>
+      <div class="tiny" style="margin-top:4px">直接改上面的数会自动切成"手动"；想让它跟着基金合计走，就勾回"自动"。</div>
       <div class="tiny" style="margin-top:4px">单轨 ${monthlyDCA()} 元/月；双轨全开 ${monthlyDCA() + dualMonthlyExtra("double")} 元/月（每条双轨叠加 daily×21，走子弹）。当前实际 ${monthlyDCA() + dualMonthlyExtra()} 元/月。</div>
     </div>
     <div class="field"><label>弹药(元)</label><input class="inp" data-cf="ammo" value="${CFG.ammo}"></div>
@@ -913,9 +915,10 @@ function pageSettings() {
   <div class="card">
     <div class="h">定投基金（只吃定投，不手动补）</div>
     <table>
-      <tr><th>名称</th><th>代码</th><th>频率</th><th>月折算</th><th></th></tr>
+      <tr><th>名称</th><th>代码</th><th>频率</th><th>月投入(可改)</th><th></th></tr>
       ${fundRows}
     </table>
+    <div class="tiny" style="margin-top:6px">频率只是方案备注；「月投入」可直接填你实际要投的金额，改完点保存规则即可。</div>
     <button class="btn ghost" data-addfund="1" style="padding:5px 10px;font-size:12px;margin-top:8px">+ 新增一只基金</button>
   </div>
 
@@ -986,7 +989,7 @@ function render() {
   const srcTag = DATA.src === "live" ? "实时盘中"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130dca";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130edit";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1123,7 +1126,7 @@ VIEW.addEventListener("click", e => {
   }
   if (t.dataset.addfund) {
     collectCfg(); saveCfg();
-    CFG.funds.push({ name: "新基金", code: "", freq: "每周 10", perMonth: 0 });
+    CFG.funds.push({ name: "新基金", code: "", freq: "每周 10", perMonth: perMonthFromFreq("每周 10") });
     saveCfg(); render(); return;
   }
   if (t.dataset.delfund != null) {
@@ -1231,6 +1234,22 @@ VIEW.addEventListener("click", e => {
       if (EDITING_LOG === idx) EDITING_LOG = null;
       else if (EDITING_LOG != null && EDITING_LOG > idx) EDITING_LOG--;
       render();
+    }
+  }
+});
+
+/* 月定投输入框：直接改数字 → 自动切"手动"；勾回"自动" → 填回基金合计 */
+VIEW.addEventListener("input", e => {
+  if (e.target && e.target.id === "cf_monthlyDCA") {
+    const auto = document.getElementById("cf_monthlyDCAAuto");
+    if (auto) auto.checked = false;
+  }
+});
+VIEW.addEventListener("change", e => {
+  if (e.target && e.target.id === "cf_monthlyDCAAuto") {
+    const inp = document.getElementById("cf_monthlyDCA");
+    if (inp && e.target.checked) {
+      inp.value = CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
     }
   }
 });
