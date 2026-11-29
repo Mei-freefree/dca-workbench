@@ -120,8 +120,37 @@ def drop_today(rows):
     return [r for r in rows if r[0] != TODAY]
 
 
+def quote_tencent(code):
+    """A股实时行情（腾讯，GBK）。
+
+    腾讯接口无 Referer 限制、GitHub 海外 IP 也能取到，是首选源。
+    返回 {price, date, time, name} 或 None。
+    """
+    url = "https://qt.gtimg.cn/q=%s" % code
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA, "Referer": "https://gu.qq.com", "Accept": "*/*",
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read().decode("gbk", "ignore")
+        body = raw.split('"')[1] if '"' in raw else ""
+        f = body.split("~")
+        if len(f) < 31 or not f[3]:
+            return None
+        price = float(f[3])
+        stamp = f[30]                       # 20261127161421
+        if len(stamp) < 14:
+            return None
+        date = "%s-%s-%s" % (stamp[:4], stamp[4:6], stamp[6:8])
+        tm = "%s:%s:%s" % (stamp[8:10], stamp[10:12], stamp[12:14])
+        return {"name": f[1], "price": price, "date": date, "time": tm}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def quote_cn(code):
-    """A股实时行情（新浪，GBK 编码）。返回 {price, date, time, name} 或 None。"""
+    """A股实时行情（新浪，GBK 编码）。新浪要求 Referer=sina，海外/无 Referer 会 403，
+    仅作腾讯取不到时的备用。返回 {price, date, time, name} 或 None。"""
     url = "https://hq.sinajs.cn/list=%s" % code
     try:
         req = urllib.request.Request(url, headers={
@@ -262,9 +291,10 @@ def main():
                 order.append(n)
 
         # 交易时段：用「现在这一刻」的价格判断，而不是昨天收盘
+        # 腾讯优先（海外 IP 可达），新浪备用（需 sina Referer，海外常 403）
         live = None
         if t.get("live"):
-            q = quote_cn(t["live"])
+            q = quote_tencent(t["live"]) or quote_cn(t["live"])
             print("[quote] %s: %s" % (t["label"], "取数失败" if not q else
                                       "%.2f @ %s %s" % (q["price"], q["date"], q["time"])))
             if q and q["date"] == TODAY:

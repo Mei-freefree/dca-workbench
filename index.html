@@ -116,8 +116,10 @@ const CFG = {
   ],
   targets: {
     a500: { label: "中证A500", code: "022459", cap: 400,
+      quoteCode: "sh000510",   // 腾讯实时行情代码（网页 <script> 跨域可取）
       levels: [[6,100],[12,100],[20,200],[30,200],[40,200]] },
     ndx:  { label: "纳斯达克100", code: "019172 平替", cap: 40,
+      // 美股在北京时间 14:25 尚未开盘，无当日实时，沿用隔夜收盘
       levels: [[25,10],[30,10],[35,10],[40,10]] }
   }
 };
@@ -570,8 +572,10 @@ function quoteTag() {
 }
 
 function render() {
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " +
-    (DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}` : "本机保存");
+  const srcTag = DATA.src === "live" ? "实时盘中"
+    : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
+    : "本机保存";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag;
   VIEW.innerHTML = PAGES[TAB]();
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === TAB));
   updateModeInfo();
@@ -716,9 +720,68 @@ function applyAutoData(auto) {
   return true;
 }
 
+/* 读取腾讯实时行情：脚本跨域注入后会定义全局变量 v_<code>="1~名称~代码~现价~...~时间戳"。
+   腾讯接口无 Referer 限制，手机浏览器（国内网络）可直接取到 14:30 那一刻的盘中价。 */
+function beijingNow() {
+  const n = new Date();
+  return new Date(n.getTime() + (n.getTimezoneOffset() * 60000) + 8 * 3600000); // UTC+8
+}
+function inTradingWindow() {
+  const b = beijingNow();
+  const day = b.getDay();
+  if (day === 0 || day === 6) return false;                 // 周末不开盘
+  const m = b.getHours() * 60 + b.getMinutes();
+  return (m >= 9 * 60 + 30 && m <= 11 * 60 + 30) || (m >= 13 * 60 && m <= 15 * 60);
+}
+function applyLiveQuote() {
+  const codes = Object.keys(CFG.targets).filter(k => CFG.targets[k].quoteCode);
+  if (!codes.length || !inTradingWindow()) return Promise.resolve(false);
+  let done = 0;
+  return new Promise(resolve => {
+    let changed = false;
+    codes.forEach(k => {
+      const code = CFG.targets[k].quoteCode;
+      const s = document.createElement("script");
+      s.charset = "gbk";
+      s.src = "https://qt.gtimg.cn/q=" + code + "&_=" + Date.now();
+      s.onload = () => {
+        try {
+          const v = window["v_" + code];
+          const f = v ? v.split("~") : [];
+          const price = parseFloat(f[3]);
+          const stamp = f[30] || "";                          // 20261123143000
+          const ymd = stamp.slice(0, 4) + "-" + stamp.slice(4, 6) + "-" + stamp.slice(6, 8);
+          const hhmm = stamp.slice(8, 10) + ":" + stamp.slice(10, 12);
+          const bj = beijingNow();
+          const todayStr = bj.getFullYear() + "-" + String(bj.getMonth() + 1).padStart(2, "0") +
+            "-" + String(bj.getDate()).padStart(2, "0");
+          if (isFinite(price) && price > 0 && ymd === todayStr && DATA[k] && DATA[k].high > 0) {
+            DATA[k].close = price;                            // 只用盘中价替换当前值，52 周高不变
+            DATA[k].quote = "intraday";
+            DATA[k].quoteTime = hhmm;
+            changed = true;
+          }
+        } catch (e) { /* 解析失败就保留原值 */ }
+        if (++done === codes.length) {
+          if (changed) {
+            DATA.src = "live";
+            save(K_DATA, DATA);
+            render();
+          }
+          resolve(changed);
+        }
+      };
+      s.onerror = () => { if (++done === codes.length) resolve(changed); };
+      document.head.appendChild(s);
+    });
+  });
+}
+
+/* 先读 data.json（拿 52 周高与已用额度），再叠加实时盘中价。
+   这样盘中价只覆盖 close，基准和额度都来自云端，两者不打架。 */
 fetch("./data.json", { cache: "no-store" })
   .then(r => (r.ok ? r.json() : null))
-  .then(auto => { applyAutoData(auto); })
+  .then(auto => { applyAutoData(auto); return applyLiveQuote(); })
   .catch(() => { /* 本地打开、或还没生成 data.json 时，用手填数字 */ });
 
 /* 注册 service worker：装了以后从桌面图标打开就是全屏 App（没有浏览器地址栏/底栏），断网也能看上次数据 */
