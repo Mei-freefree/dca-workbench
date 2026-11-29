@@ -689,15 +689,15 @@ function pageRule() {
     </ul>
   </div>
   <div class="card">
-    <div class="h">止盈信号 · 占位区 <span class="pill off">现在不执行</span></div>
+    <div class="h">止盈信号 · 已启用</div>
     <table>
       <tr><th>信号</th><th>阈值</th><th>当前</th></tr>
-      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span class="pill off">未接入</span></td></tr>
-      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span class="pill off">未接入</span></td></tr>
-      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span class="pill off">未接入</span></td></tr>
-      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span class="pill off">未接入</span></td></tr>
+      <tr><td>估值分位</td><td class="mono">≥80%</td><td><span id="peval" class="pill ${CFG.peval >= 80 ? 'warn' : 'ok'}">${CFG.peval >= 80 ? '已触发' : '未达标'}</span></td></tr>
+      <tr><td>年化收益目标</td><td class="mono">达标</td><td><span id="pyield" class="pill ${CFG.pyield >= 目标年化收益率 ? 'warn' : 'ok'}">${CFG.pyield >= 目标年化收益率 ? '已触发' : '未达标'}</span></td></tr>
+      <tr><td>再平衡需要</td><td class="mono">单只占比过高</td><td><span id="prebal" class="pill ${CFG.prebalance ? 'warn' : 'ok'}">${CFG.prebalance ? '已触发' : '正常'}</span></td></tr>
+      <tr><td>买入逻辑破坏</td><td class="mono">人工判断</td><td><span id="plogic" class="pill ${CFG.plogic ? 'warn' : 'ok'}">${CFG.plogic ? '已检测到异常' : '正常'}</span></td></tr>
     </table>
-    <div class="tiny" style="margin-top:8px">四类信号任一出现才讨论止盈。现在是<b>建仓期</b>，此区只占位、不接数据、不触发任何操作 —— 只积累，不止盈。</div>
+    <div class="tiny" style="margin-top:8px">四类信号任一触发则建议考虑止盈。<b>备注</b>：此功能已启用，但仍建议在风险可控范围内操作，且买入逻辑破坏需要人工复核。若四类信号均未触发，继续持有为主。</div>
   </div>
   <div class="card">
     <div class="h">数据口径（锁死）</div>
