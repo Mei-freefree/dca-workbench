@@ -144,7 +144,9 @@ const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); re
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let DATA = load(K_DATA, DEFAULT_DATA);
-let LOG  = load(K_LOG, []);
+/* 过滤历史残留的坏记录：缺标的/金额无效的直接丢掉，避免记录页渲染崩溃 */
+let LOG  = (load(K_LOG, []) || []).filter(r =>
+  r && typeof r === "object" && r.target && isFinite(r.amount));
 
 /* 用户改过的规则（基金列表、档位、弹药…）存在本机，加载时覆盖默认值 */
 const K_CFG = "dca.cfg.v2";
@@ -215,6 +217,23 @@ function ammoLeft() {
     rounds: left / cycle,        // 还够几轮完整下跌
     months: left / capMonth      // 每月都打满够几个月
   };
+}
+
+/* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
+function addLog(rec) {
+  LOG.push(rec);
+  save(K_LOG, LOG);
+  const k = rec.target;
+  if (k && (k in CFG.targets)) {
+    DATA.used = DATA.used || {};
+    DATA.used[k] = (DATA.used[k] || 0) + rec.amount;
+    if (rec.level != null) {
+      DATA.consumed = DATA.consumed || {};
+      if (!DATA.consumed[k]) DATA.consumed[k] = [];
+      if (!DATA.consumed[k].includes(rec.level)) DATA.consumed[k].push(rec.level);
+    }
+    save(K_DATA, DATA);
+  }
 }
 
 /* ============ 5. 小组件 ============ */
@@ -358,15 +377,32 @@ function pageLadder() {
 }
 
 function pageLog() {
-  if (!LOG.length) return `<div class="card"><div class="empty">还没有补仓记录。<br>在「档位」页点「记一笔」会自动记到这里。</div></div>`;
-  const rows = LOG.slice().reverse().map((r, i) => `<tr>
-      <td>${r.date}</td>
-      <td>${CFG.targets[r.target].label}<br><span class="tiny">${r.level}% 档</span></td>
+  const opts = Object.keys(CFG.targets)
+    .map(k => `<option value="${k}">${esc(CFG.targets[k].label)}</option>`).join("");
+  const form = `<div class="card">
+    <div class="h">手动记一笔</div>
+    <div class="tiny" style="margin-bottom:10px">补仓后记这里：会自动累加本月额度、消化对应档位。</div>
+    <div class="field"><label>标的</label><select id="m_target" class="inp">${opts}</select></div>
+    <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="如 30"></div>
+    <div class="field"><label>金额</label><input id="m_amount" class="inp" type="number" inputmode="decimal" placeholder="如 200"></div>
+    <div class="field"><label>日期</label><input id="m_date" class="inp" type="date" value="${DATA.asOf || ""}"></div>
+    <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">添加记录</button>
+    <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
+  </div>`;
+  if (!LOG.length) return form + `<div class="card"><div class="empty">还没有补仓记录。<br>在「档位」页点「记一笔」，或用上方表单手动添加。</div></div>`;
+  const rows = LOG.slice().reverse().map((r, i) => {
+    const tg = CFG.targets[r.target];
+    const label = tg ? esc(tg.label) : "已删除标的";
+    const lvl = (r.level != null ? r.level + "% 档" : "手动补");
+    return `<tr>
+      <td>${esc(r.date || "")}</td>
+      <td>${label}<br><span class="tiny">${lvl}</span></td>
       <td class="mono">${r.amount}</td>
       <td style="text-align:right"><button class="btn ghost" data-del="${LOG.length - 1 - i}">删</button></td>
-    </tr>`).join("");
+    </tr>`;
+  }).join("");
   const total = LOG.reduce((s, r) => s + r.amount, 0);
-  return `<div class="card">
+  return form + `<div class="card">
     <div class="h">补仓流水 · 共 ${LOG.length} 笔 / ${money(total)} 元</div>
     <table><tr><th>日期</th><th>标的</th><th>金额</th><th></th></tr>${rows}</table>
   </div>`;
@@ -667,8 +703,14 @@ VIEW.addEventListener("click", e => {
   }
   if (t.dataset.deltarget) {
     collectCfg();
-    delete CFG.targets[t.dataset.deltarget];
-    delete DATA[t.dataset.deltarget];
+    const dk = t.dataset.deltarget;
+    delete CFG.targets[dk];
+    delete DATA[dk];
+    /* 连带清理该标的的记录与额度桶，避免流水里留下悬空记录 */
+    LOG = LOG.filter(r => r.target !== dk);
+    save(K_LOG, LOG);
+    if (DATA.used) delete DATA.used[dk];
+    if (DATA.consumed) delete DATA.consumed[dk];
     saveCfg(); save(K_DATA, DATA); render(); return;
   }
   if (t.dataset.addtarget) {
@@ -678,21 +720,48 @@ VIEW.addEventListener("click", e => {
     ensureData(); saveCfg(); save(K_DATA, DATA); render(); return;
   }
 
+  if (t.id === "btn_addlog") {
+    const key = document.getElementById("m_target").value;
+    const lvRaw = document.getElementById("m_level").value.trim();
+    const amt = Number(document.getElementById("m_amount").value);
+    const date = document.getElementById("m_date").value.trim() || DATA.asOf;
+    const msg = document.getElementById("addlogmsg");
+    if (!key || !(key in CFG.targets)) { msg.textContent = "请先选标的"; return; }
+    if (!isFinite(amt) || amt <= 0) { msg.textContent = "金额要填大于 0 的数字"; return; }
+    const lv = lvRaw === "" ? null : Number(lvRaw);
+    if (lv != null && !isFinite(lv)) { msg.textContent = "档位要填数字，或留空"; return; }
+    addLog({ target: key, level: lv, amount: amt, month: date.slice(0, 7), date });
+    render();
+    const m2 = document.getElementById("addlogmsg");
+    if (m2) m2.textContent = "已添加：" + CFG.targets[key].label + " " + money(amt) + " 元";
+    return;
+  }
   if (t.dataset.log) {
     const key = t.dataset.log, lv = Number(t.dataset.lv), amt = Number(t.dataset.amt);
-    LOG.push({ target: key, level: lv, amount: amt, month: thisMonth(), date: DATA.asOf });
-    save(K_LOG, LOG);
-    DATA.used[key] = (DATA.used[key] || 0) + amt;
-    if (!DATA.consumed[key]) DATA.consumed[key] = [];
-    if (!DATA.consumed[key].includes(lv)) DATA.consumed[key].push(lv);
-    save(K_DATA, DATA); render(); return;
+    addLog({ target: key, level: lv, amount: amt, month: thisMonth(), date: DATA.asOf });
+    render(); return;
   }
   if (t.dataset.reset) {
     DATA.consumed[t.dataset.reset] = [];
     DATA.used[t.dataset.reset] = 0;
     save(K_DATA, DATA); render(); return;
   }
-  if (t.dataset.del != null) { LOG.splice(Number(t.dataset.del), 1); save(K_LOG, LOG); render(); }
+  if (t.dataset.del != null) {
+    const idx = Number(t.dataset.del);
+    if (idx >= 0 && idx < LOG.length) {
+      /* 删记录时把当初累加的额度与消化的档位一并回退，保持账实一致 */
+      const r = LOG[idx];
+      if (r && r.target && (r.target in CFG.targets)) {
+        DATA.used = DATA.used || {};
+        DATA.used[r.target] = Math.max(0, (DATA.used[r.target] || 0) - r.amount);
+        if (r.level != null && DATA.consumed && DATA.consumed[r.target]) {
+          DATA.consumed[r.target] = DATA.consumed[r.target].filter(x => x !== r.level);
+        }
+        save(K_DATA, DATA);
+      }
+      LOG.splice(idx, 1); save(K_LOG, LOG); render();
+    }
+  }
 });
 
 render();
