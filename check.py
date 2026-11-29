@@ -78,16 +78,6 @@ DUAL = {
     "openDD": 15, "closeDD": 10, "daily": 10, "source": "补仓子弹（余额宝）",
 }
 
-# 五只定投基金（路线A：取净值显示在页面，供止盈参考）
-FUNDS = [
-    ("022459", "易方达中证A500"),
-    ("017641", "摩根标普500"),
-    ("016452", "南方纳指100"),
-    ("002849", "金信智能中国2025"),
-    ("012733", "易方达人工智能"),
-    ("019172", "摩根纳斯达克100"),  # 双轨用
-]
-
 
 def http_get(url, referer=None, timeout=25, tries=3):
     last = None
@@ -147,30 +137,6 @@ def closes_tencent(kind, code):
     node = (d.get("data") or {}).get(code) or {}
     arr = node.get("day") or node.get("qfqday") or []
     return [(r[0], float(r[2])) for r in arr if len(r) >= 3]
-
-
-def get_fund_nav(code):
-    """从东财 pingzhongdata 获取基金单位净值（dwjz/gsz）。
-    返回 {dwjz, gsz, jzrq, gztime} 或 None。
-    """
-    url = "http://fund.eastmoney.com/pingzhongdata/%s.js" % code
-    try:
-        req = urllib.request.Request(url, headers={
-            "User-Agent": UA, "Referer": "http://fund.eastmoney.com/", "Accept": "*/*",
-        })
-        with urllib.request.urlopen(req, timeout=15) as r:
-            raw = r.read().decode("utf-8", "ignore")
-        # Data_netWorthTrend = [{"x": ts, "y": nav, "equity": ...}, ...]
-        m = re.search(r'var Data_netWorthTrend\s*=\s*(\[.*?\])\s*;', raw, re.S)
-        if not m:
-            return None
-        arr = json.loads(m.group(1))
-        if not arr:
-            return None
-        last = arr[-1]
-        return {"dwjz": last.get("y"), "gsz": last.get("gsz"), "jzrq": last.get("x")}
-    except Exception:  # noqa: BLE001
-        return None
 
 
 def drop_today(rows):
@@ -286,7 +252,6 @@ def write_data_json(state):
     sts = state.get("targets", {})
     out = {"generated": NOW.strftime("%Y-%m-%d %H:%M UTC"),
            "lastRun": state.get("lastRun", ""),
-           "navs": state.get("navs", {}),
            "targets": {}}
     for t in TARGETS:
         key = t["key"]
@@ -354,7 +319,6 @@ def main():
     alerts, lines, warns, blocked = [], [], [], []
     dual_cur_dd = None   # 纳指当前回撤，供循环外推进双轨状态
 
-    navs = state.setdefault("navs", {})
     for t in TARGETS:
         key = t["key"]
         is_dual = (key == DUAL["key"])  # 纳指已改双轨定投，退出旧手动档位逻辑
@@ -494,15 +458,6 @@ def main():
             dual_info["since"] = dprev.get("since", "")
         state["dual"] = {"state": dual_info["state"], "since": dual_info["since"],
                          "dd": dual_info["cur"], "changed": dual_info["changed"]}
-
-    # 取五只定投基金的单位净值（路线A：显示在页面，供止盈参考）
-    for code, name in FUNDS:
-        nav = get_fund_nav(code)
-        if nav:
-            navs[code] = dict(nav, name=name)
-            print("[nav] %s(%s): 净值 %s @ %s" % (name, code, nav.get("dwjz"), nav.get("jzrq")))
-        else:
-            print("[nav] %s(%s): 取净值失败" % (name, code))
 
     state["lastRun"] = NOW.strftime("%Y-%m-%d %H:%M:%S")
     if alerts:
