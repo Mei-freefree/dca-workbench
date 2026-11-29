@@ -213,15 +213,7 @@ function ammoLeft() {
   const keys = Object.keys(CFG.targets);
   const used = keys.reduce((s, k) => s + usedThisMonth(k), 0);
   const left = CFG.ammo - used;
-  // 一轮完整下跌：把两只基金每一档都按规矩补一遍要花多少
-  const cycle = keys.reduce((s, k) =>
-    s + CFG.targets[k].levels.reduce((a, [, amt]) => a + amt, 0), 0);
-  const capMonth = keys.reduce((s, k) => s + CFG.targets[k].cap, 0);
-  return {
-    left, used, cycle, capMonth,
-    rounds: left / cycle,        // 还够几轮完整下跌
-    months: left / capMonth      // 每月都打满够几个月
-  };
+  return { left, used };
 }
 
 /* 统一写入补仓记录：无论从档位页「记一笔」还是记录页手动添加，都同步本机额度与已消化档位 */
@@ -339,15 +331,11 @@ function pageHome() {
     <div class="h">补仓弹药 · ${hasAmmo ? "余 " + money(ammo.left) + " 元" : "未填"}${hasAmmo ? "" : ' <span class="pill off">去设置页填一次</span>'}</div>
     ${bar(usedPct)}
     <div class="row" style="margin-top:8px">
-      <div class="stat"><div class="k">已用</div><div class="v mono">${money(ammo.used)}</div></div>
-      <div class="stat"><div class="k">够几轮完整下跌</div><div class="v mono">${hasAmmo ? ammo.rounds.toFixed(1) + " 轮" : "—"}</div></div>
-      <div class="stat"><div class="k">每月打满够几月</div><div class="v mono">${hasAmmo ? ammo.months.toFixed(1) + " 月" : "—"}</div></div>
+      <div class="stat"><div class="k">总额</div><div class="v mono">${hasAmmo ? money(CFG.ammo) : "—"}</div></div>
+      <div class="stat"><div class="k">本月已用</div><div class="v mono">${hasAmmo ? money(ammo.used) : "—"}</div></div>
+      <div class="stat"><div class="k">剩余</div><div class="v mono">${hasAmmo ? money(ammo.left) : "—"}</div></div>
     </div>
     <div class="tiny" style="margin-top:8px">
-      不按「每档固定 200」折算，按规矩实际算：<b>一轮完整下跌</b>（把每只标的的每一档都补一遍）=
-      ${Object.keys(CFG.targets).map(k => `${CFG.targets[k].label} ${CFG.targets[k].levels.map(([lv, amt]) => `${lv}%补${amt}`).join("/")}`).join(" + ")}
-      = <b>${money(ammo.cycle)} 元</b>；一个月最多也只花 <b>${money(ammo.capMonth)} 元</b>
-      （${Object.keys(CFG.targets).map(k => `${CFG.targets[k].label}封顶 ${CFG.targets[k].cap}`).join(" + ")}）。
       应急金 ${CFG.emergency > 0 ? money(CFG.emergency) + " 元在微信" : "（未填）"}，独立于弹药，任何时候不动。
     </div>
   </div>
