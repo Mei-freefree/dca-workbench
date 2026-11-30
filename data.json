@@ -1,22 +1,22 @@
 {
-  "generated": "2026-11-30 02:39 UTC",
-  "lastRun": "2026-11-30 02:39:43",
+  "generated": "2026-12-01 03:36 UTC",
+  "lastRun": "2026-12-01 03:36:25",
   "targets": {
     "a500": {
       "label": "中证A500",
       "fund": "022459",
-      "asOf": "2026-11-27",
-      "close": 4853.29,
+      "asOf": "2026-11-30",
+      "close": 4948.34,
       "high": 6373.56,
       "highDate": "2026-06-22",
-      "dd": 23.85,
+      "dd": 22.36,
       "quote": "close",
       "quoteTime": "",
       "live": false,
       "next": 30,
       "nextPrice": 4461.49,
-      "dropToNext": 8.07,
-      "used": 400,
+      "dropToNext": 9.84,
+      "used": 0,
       "cap": 400,
       "consumed": [
         6,
@@ -43,5 +43,5 @@
       "consumed": []
     }
   },
-  "asOf": "2026-11-27"
+  "asOf": "2026-11-30"
 }
