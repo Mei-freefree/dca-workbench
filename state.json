@@ -1,13 +1,13 @@
 {
   "duals": {
     "ndx": {
-      "changed": true,
+      "changed": false,
       "dd": 15.28,
       "since": "2026-12-09",
       "state": "double"
     }
   },
-  "lastRun": "2026-12-09 02:54:14",
+  "lastRun": "2026-12-09 03:07:30",
   "navs": {
     "002849": {
       "dwjz": 2.7168,
