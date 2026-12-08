@@ -118,9 +118,11 @@ const CFG = {
   targets: {
     a500: { label: "中证A500", code: "022459", cap: 400,
       quoteCode: "sh000510",   // 腾讯实时行情代码（网页 <script> 跨域可取）
+      klineCode: "sh000510", klineApi: "fqkline",  // 日线：页面自己取，算52周高，不靠GitHub
       levels: [[6,100],[12,100],[20,200],[30,200],[40,200]] },
     ndx:  { label: "纳斯达克100", code: "019172 平替", cap: 40,
       // 美股在北京时间 14:25 尚未开盘，无当日实时，沿用隔夜收盘
+      klineCode: "usNDX", klineApi: "usfqkline",   // 美股日线必须用 usfqkline（fqkline 只回1行）
       levels: [[25,10],[30,10],[35,10],[40,10]] }
   },
   // 双轨定投（可多条）：把某只基金从「手动补仓」改为「条件定投开关」
@@ -1009,9 +1011,10 @@ function quoteTag() {
 
 function render() {
   const srcTag = DATA.src === "live" ? "实时盘中"
+    : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261130base";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261208kline";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1402,12 +1405,62 @@ function applyLiveQuote() {
   });
 }
 
-/* 先读 data.json（拿 52 周高与已用额度），再叠加实时盘中价。
-   这样盘中价只覆盖 close，基准和额度都来自云端，两者不打架。 */
+/* ===== 自取腾讯日线：页面每天自己算 52 周高与最新收盘，不再等 GitHub 定时任务 =====
+   日线接口是 JSONP（_var=xxx 变量赋值），可用 <script src> 跨域加载。
+   只更新 close/high/asOf，不碰 used/consumed（额度以本地记账为准）。
+   A500 用 fqkline，纳指美股必须用 usfqkline（fqkline 只回 1 行）。 */
+function applyKline() {
+  const keys = Object.keys(CFG.targets).filter(k => CFG.targets[k].klineCode);
+  if (!keys.length) return Promise.resolve(false);
+  let done = 0, changed = false;
+  return new Promise(resolve => {
+    keys.forEach((k, idx) => {
+      const tk = CFG.targets[k];
+      const varName = "kline_" + k + "_" + idx;          // 每个标的独立变量，避免并行冲突
+      const s = document.createElement("script");
+      s.charset = "utf-8";
+      s.src = "https://web.ifzq.gtimg.cn/appstock/app/" + tk.klineApi +
+              "/get?_var=" + varName + "&param=" + tk.klineCode + ",day,,,300,qfq&_=" + Date.now();
+      s.onload = () => {
+        try {
+          const d = window[varName];
+          const node = d && d.data && d.data[tk.klineCode];
+          const day = node && (node.day || node.qfqday) || [];
+          const closes = day.map(r => parseFloat(r[2])).filter(x => isFinite(x) && x > 0);
+          if (closes.length) {
+            const win = closes.slice(-252);               // 最近 252 个完整收盘 = 52 周滚动
+            const hi = Math.max.apply(null, win);
+            const hiIdx = closes.lastIndexOf(hi);         // 最高点那天（用于展示）
+            const close = closes[closes.length - 1];
+            const dstr = day[day.length - 1][0];          // 最新收盘日 YYYY-MM-DD
+            if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
+            DATA[k].close = close;
+            DATA[k].high = hi;
+            if (hiIdx >= 0) DATA[k].highDate = day[hiIdx][0];
+            DATA[k].quote = "close";
+            DATA[k].quoteTime = "";
+            if (dstr && (!DATA.asOf || dstr > DATA.asOf)) DATA.asOf = dstr;  // asOf 取最新
+            changed = true;
+          }
+        } catch (e) { /* 解析失败保留原值 */ }
+        if (++done === keys.length) {
+          if (changed) { DATA.src = "kline"; DATA.generated = ""; save(K_DATA, DATA); render(); }
+          resolve(changed);
+        }
+      };
+      s.onerror = () => { if (++done === keys.length) resolve(changed); };
+      document.head.appendChild(s);
+    });
+  });
+}
+
+/* 加载顺序：先读 data.json（拿云端额度/双轨状态），再自取腾讯日线覆盖最新收盘与52周高，
+   最后叠加盘中实时价。三层各自只管自己那份数据，不打架。 */
 fetch("./data.json", { cache: "no-store" })
   .then(r => (r.ok ? r.json() : null))
-  .then(auto => { applyAutoData(auto); return applyLiveQuote(); })
-  .catch(() => { /* 本地打开、或还没生成 data.json 时，用手填数字 */ });
+  .then(auto => { try { applyAutoData(auto); } catch (e) {} return applyKline(); })
+  .then(() => applyLiveQuote())
+  .catch(() => { applyKline(); });   /* 本地打开或 data.json 缺失时，仍靠腾讯日线更新 */
 
 /* 注册 service worker：装了以后从桌面图标打开就是全屏 App（没有浏览器地址栏/底栏），断网也能看上次数据 */
 if ("serviceWorker" in navigator && location.protocol === "https:") {
