@@ -199,8 +199,10 @@ Object.keys(CFG.targets).forEach(k => {
   if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
   if (!DATA.used) DATA.used = {};
   if (!DATA.consumed) DATA.consumed = {};
+  if (!DATA.marked) DATA.marked = {};
   if (DATA.used[k] == null) DATA.used[k] = 0;
   if (!DATA.consumed[k]) DATA.consumed[k] = [];
+  if (!DATA.marked[k]) DATA.marked[k] = [];
 });
 /* DATA 旧格式迁移：DATA.dual(单对象) → DATA.duals[key] */
 if (!DATA.duals || typeof DATA.duals !== "object") DATA.duals = {};
@@ -252,19 +254,21 @@ function dualMonthlyExtra(state) {
 }
 
 function usedThisMonth(key) {
-  if (DATA.usedMonth !== thisMonth()) {           // 跨月自动重置
+  if (DATA.usedMonth !== thisMonth()) {           // 跨月：只重置本月额度，已消化档位保留
     const oldMonth = DATA.usedMonth;
     DATA.usedMonth = thisMonth();
-    DATA.used = {}; DATA.consumed = {};
-    Object.keys(CFG.targets).forEach(k => { DATA.used[k] = 0; DATA.consumed[k] = []; });
-    DATA.resetNotice = `已进入 ${thisMonth()}，上月（${oldMonth || "—"}）额度已重置，本月额度与已消化档位全部归零。`;
+    DATA.used = {};
+    Object.keys(CFG.targets).forEach(k => { DATA.used[k] = 0; });
+    // 注意：consumed / marked 不清空 —— 档位是价格触发的，只有「创新高复位」才全档归零
+    DATA.resetNotice = `已进入 ${thisMonth()}，本月额度已重置为 0。已补过的档位保留（不重复补），只有创新高才全档复位。`;
     save(K_DATA, DATA);
   }
   return DATA.used[key] || 0;
 }
 function consumedLevels(key) {
   const base = (DATA.consumed && DATA.consumed[key]) || [];
-  return new Set([...base, ...LOG.filter(r => r.target === key).map(r => r.level)]);
+  const marked = (DATA.marked && DATA.marked[key]) || [];   // 手工标记已补（不记账、不计额度）
+  return new Set([...base, ...marked, ...LOG.filter(r => r.target === key).map(r => r.level)]);
 }
 /* 下一档 = 当前回撤还没到、且没被消化过的最小档位 */
 function nextLevel(key) {
@@ -636,20 +640,32 @@ function pageLadder() {
     const monthUsed = usedThisMonth(key);
     const full = monthUsed >= t.cap;
     const high = DATA[key].high, close = DATA[key].close;
+    const marked = (DATA.marked && DATA.marked[key]) || [];
     const rows = t.levels.map(([lv, amt]) => {
       const isDone = done.has(lv);
+      const isMarked = marked.includes(lv);
       const active = cur >= lv;
       const price = high * (1 - lv / 100);
       const gap = close > 0 ? (close - price) / close * 100 : NaN;
-      const st = isDone ? '<span class="pill ok">已消化</span>'
+      const st = isMarked ? '<span class="pill ok">已补(未记账)</span>'
+        : isDone ? '<span class="pill ok">已消化</span>'
         : active ? '<span class="pill warn">已跌破·待补</span>'
         : `<span class="pill off">还差 ${isFinite(gap) ? gap.toFixed(2) : "-"}%</span>`;
+      // 操作列：待补的档位可「记一笔」或「标已补」；已手工标记的可以「撤销标记」
+      let ops = "";
+      if (isMarked) {
+        ops = `<button class="btn ghost" data-unmark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px">撤销标记</button>`;
+      } else if (!isDone && active && !full) {
+        ops = `<button class="btn ghost" data-log="${key}" data-lv="${lv}" data-amt="${amt}" style="padding:3px 7px;font-size:11px">记一笔</button>`
+            + `<button class="btn ghost" data-mark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px;margin-left:4px">标已补</button>`;
+      } else {
+        ops = `<button class="btn ghost" disabled style="padding:3px 7px;font-size:11px">记一笔</button>`;
+      }
       return `<tr>
         <td class="mono">${lv}%<br><span class="tiny">点 ${price.toFixed(2)}</span></td>
         <td class="mono">${amt}</td>
         <td>${st}</td>
-        <td style="text-align:right"><button class="btn ghost" data-log="${key}" data-lv="${lv}" data-amt="${amt}"
-          ${!active || isDone || full ? "disabled" : ""}>记一笔</button></td></tr>`;
+        <td style="text-align:right">${ops}</td></tr>`;
     }).join("");
     return `<div class="card">
       <div class="h" style="display:flex;justify-content:space-between;align-items:center">
@@ -1014,7 +1030,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261208kline";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261209mark";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1189,6 +1205,7 @@ VIEW.addEventListener("click", e => {
     EDITING_LOG = null;   // 下标可能已失效，退出编辑态
     if (DATA.used) delete DATA.used[dk];
     if (DATA.consumed) delete DATA.consumed[dk];
+    if (DATA.marked) delete DATA.marked[dk];
     saveCfg(); save(K_DATA, DATA); render(); return;
   }
   if (t.dataset.addtarget) {
@@ -1253,8 +1270,27 @@ VIEW.addEventListener("click", e => {
     TAB = "log";
     render(); return;
   }
+  if (t.dataset.mark) {
+    /* 标记某档「已补但不记账」：加入 marked，不写 LOG、不计额度 */
+    const k = t.dataset.mark, lv = Number(t.dataset.lv);
+    if (!DATA.marked) DATA.marked = {};
+    if (!DATA.marked[k]) DATA.marked[k] = [];
+    if (!DATA.marked[k].includes(lv)) DATA.marked[k].push(lv);
+    save(K_DATA, DATA); render(); return;
+  }
+  if (t.dataset.unmark) {
+    /* 撤销手工标记：从 marked 移除，档位重新变回待补 */
+    const k = t.dataset.unmark, lv = Number(t.dataset.lv);
+    if (DATA.marked && DATA.marked[k]) {
+      DATA.marked[k] = DATA.marked[k].filter(x => x !== lv);
+      save(K_DATA, DATA); render();
+    }
+    return;
+  }
   if (t.dataset.reset) {
+    /* 创新高复位：所有档位归零（含手工标记） */
     DATA.consumed[t.dataset.reset] = [];
+    DATA.marked[t.dataset.reset] = [];
     DATA.used[t.dataset.reset] = 0;
     save(K_DATA, DATA); render(); return;
   }
