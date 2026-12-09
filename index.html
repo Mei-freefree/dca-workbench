@@ -166,7 +166,18 @@ let NEWLOG_PREFILL = null; // 从档位页「记一笔」跳来时预填 {key,lv
 
 /* 用户改过的规则（基金列表、档位、弹药…）存在本机，加载时覆盖默认值 */
 const K_CFG = "dca.cfg.v2";
+/* 出厂 targets 快照：旧存档是浅覆盖，会把后来新增的数据源字段（klineCode/klineApi/quoteCode）
+   冲掉，导致「页面自取实时数据」失效、价格停在旧值。合并存档后按 key 把这些字段补回，
+   让老用户不用清缓存也能实时更新。用户自己改过的 label/cap/levels 一律保留。 */
+const FACTORY_TARGETS = JSON.parse(JSON.stringify(CFG.targets));
 Object.assign(CFG, load(K_CFG, {}));
+Object.keys(FACTORY_TARGETS).forEach(k => {
+  const f = FACTORY_TARGETS[k], cur = CFG.targets[k];
+  if (!cur || typeof cur !== "object") return;   // 用户主动删掉的标的，不复活
+  ["quoteCode", "klineCode", "klineApi"].forEach(field => {
+    if (cur[field] == null && f[field] != null) cur[field] = f[field];
+  });
+});
 /* 自愈守卫：双轨/月定投自动开关是后加的字段，旧存档可能缺或被改坏。
    缺了就补回默认值，确保主页纳指卡一定显示单双轨，不用手动清缓存。 */
 const DUAL_DEFAULT = { key: "ndx", fund: "019172", baseLabel: "南方纳指100", baseFund: "016452", openDD: 15, closeDD: 10, daily: 10, source: "补仓子弹（余额宝）" };
@@ -266,9 +277,14 @@ function usedThisMonth(key) {
   return DATA.used[key] || 0;
 }
 function consumedLevels(key) {
+  const cur = dd(key);
   const base = (DATA.consumed && DATA.consumed[key]) || [];
   const marked = (DATA.marked && DATA.marked[key]) || [];   // 手工标记已补（不记账、不计额度）
-  return new Set([...base, ...marked, ...LOG.filter(r => r.target === key).map(r => r.level)]);
+  const s = new Set([...base, ...marked, ...LOG.filter(r => r.target === key).map(r => r.level)]);
+  // 反弹站上浅档 → 该档复活：当前回撤已收窄到该档以内（cur < lv），就不算已消化，
+  // 下次再真正跌破时可重新提示。不改存储，只在计算层复活，避免连续多日买入。
+  (CFG.targets[key].levels || []).forEach(([lv]) => { if (cur < lv) s.delete(lv); });
+  return s;
 }
 /* 下一档 = 当前回撤还没到、且没被消化过的最小档位 */
 function nextLevel(key) {
@@ -371,12 +387,17 @@ function dualSetManual(key, state) {
   save(K_DATA, DATA);
 }
 
-/* 一条记录对「本月额度 / 已消化档位」的贡献：新增与编辑保存后都要调用 */
+/* 一条记录属于哪个月：以 month 为准，兼容旧记录用 date 兜底 */
+function recMonth(rec) { return (rec.month || (rec.date || "").slice(0, 7) || "").slice(0, 7); }
+/* 一条记录对「本月额度 / 已消化档位」的贡献：新增与编辑保存后都要调用。
+   额度只统计“当月”记录——跨月编辑历史补仓不污染本月额度；档位与月份无关，任何记录都消化。 */
 function applyLogContribution(rec) {
   const k = rec.target;
   if (k && (k in CFG.targets)) {
-    DATA.used = DATA.used || {};
-    DATA.used[k] = (DATA.used[k] || 0) + (rec.amount || 0);
+    if (recMonth(rec) === thisMonth()) {
+      DATA.used = DATA.used || {};
+      DATA.used[k] = (DATA.used[k] || 0) + (rec.amount || 0);
+    }
     if (rec.level != null) {
       DATA.consumed = DATA.consumed || {};
       if (!DATA.consumed[k]) DATA.consumed[k] = [];
@@ -390,8 +411,10 @@ function revertLog(rec) {
   if (!rec) return;
   const k = rec.target;
   if (k && (k in CFG.targets)) {
-    DATA.used = DATA.used || {};
-    DATA.used[k] = Math.max(0, (DATA.used[k] || 0) - (rec.amount || 0));
+    if (recMonth(rec) === thisMonth()) {
+      DATA.used = DATA.used || {};
+      DATA.used[k] = Math.max(0, (DATA.used[k] || 0) - (rec.amount || 0));
+    }
     if (rec.level != null && DATA.consumed && DATA.consumed[k]) {
       DATA.consumed[k] = DATA.consumed[k].filter(x => x !== rec.level);
     }
@@ -507,7 +530,7 @@ function pageHome() {
   const dcaNow = dcaBase + dcaExtra;
   const activeDoubles = (CFG.duals || []).filter(d => (dualEvals[d.key] || {}).state === "double");
   const dcaDetail = (CFG.duals || []).length
-    ? `单轨 ${dcaBase} / 双轨全开 ${dcaDoubleFull} 元·月（双轨每开一条叠加 ${(CFG.duals[0].daily || 0) * 21}/月，走子弹）`
+    ? `单轨 ${dcaBase} / 双轨全开 ${dcaDoubleFull} 元·月（每条双轨各叠加约 ${Math.round((CFG.duals || []).reduce((s, d) => s + (Number(d.daily) || 0) * 21, 0))}/月，走子弹）`
     : "";
   const dcaStatTxt = activeDoubles.length
     ? `${dcaNow} <span class="pill warn">双轨</span>`
@@ -656,7 +679,10 @@ function pageLadder() {
       if (isMarked) {
         ops = `<button class="btn ghost" data-unmark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px">撤销标记</button>`;
       } else if (!isDone && active && !full) {
-        ops = `<button class="btn ghost" data-log="${key}" data-lv="${lv}" data-amt="${amt}" style="padding:3px 7px;font-size:11px">记一笔</button>`
+        // 预填金额受“本月剩余额度”约束：剩余不足整档时只补剩余，绝不突破月封顶
+        const room = t.cap - monthUsed;
+        const prefill = Math.min(amt, room);
+        ops = `<button class="btn ghost" data-log="${key}" data-lv="${lv}" data-amt="${prefill}" style="padding:3px 7px;font-size:11px">记一笔${prefill < amt ? `(${prefill})` : ""}</button>`
             + `<button class="btn ghost" data-mark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px;margin-left:4px">标已补</button>`;
       } else {
         ops = `<button class="btn ghost" disabled style="padding:3px 7px;font-size:11px">记一笔</button>`;
@@ -832,10 +858,12 @@ const esc = s => String(s == null ? "" : s)
 function ensureData() {
   if (!DATA.used) DATA.used = {};
   if (!DATA.consumed) DATA.consumed = {};
+  if (!DATA.marked) DATA.marked = {};
   Object.keys(CFG.targets).forEach(k => {
     if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
     if (DATA.used[k] == null) DATA.used[k] = 0;
     if (!DATA.consumed[k]) DATA.consumed[k] = [];
+    if (!DATA.marked[k]) DATA.marked[k] = [];
   });
 }
 
@@ -1462,17 +1490,20 @@ function applyKline() {
           const d = window[varName];
           const node = d && d.data && d.data[tk.klineCode];
           const day = node && (node.day || node.qfqday) || [];
-          const closes = day.map(r => parseFloat(r[2])).filter(x => isFinite(x) && x > 0);
-          if (closes.length) {
-            const win = closes.slice(-252);               // 最近 252 个完整收盘 = 52 周滚动
-            const hi = Math.max.apply(null, win);
-            const hiIdx = closes.lastIndexOf(hi);         // 最高点那天（用于展示）
-            const close = closes[closes.length - 1];
-            const dstr = day[day.length - 1][0];          // 最新收盘日 YYYY-MM-DD
+          // 保留日期与收盘的配对再过滤，避免 filter 后下标错位导致 highDate/asOf 指错日
+          const pairs = day.map(r => ({ d: r[0], c: parseFloat(r[2]) }))
+                           .filter(p => isFinite(p.c) && p.c > 0);
+          if (pairs.length) {
+            const win = pairs.slice(-252);                // 最近 252 个完整收盘 = 52 周滚动
+            const hi = Math.max.apply(null, win.map(p => p.c));
+            const hiPair = win.slice().reverse().find(p => p.c === hi);  // 最高点那天（用于展示）
+            const last = pairs[pairs.length - 1];
+            const close = last.c;
+            const dstr = last.d;                         // 最新收盘日 YYYY-MM-DD
             if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
             DATA[k].close = close;
             DATA[k].high = hi;
-            if (hiIdx >= 0) DATA[k].highDate = day[hiIdx][0];
+            if (hiPair) DATA[k].highDate = hiPair.d;
             DATA[k].quote = "close";
             DATA[k].quoteTime = "";
             if (dstr && (!DATA.asOf || dstr > DATA.asOf)) DATA.asOf = dstr;  // asOf 取最新
