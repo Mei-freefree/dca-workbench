@@ -1069,7 +1069,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261211ai";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261211fq";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1356,6 +1356,24 @@ function refreshDcaLine() {
   const fs = document.getElementById("cfFundSum");
   if (fs) fs.textContent = CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
 }
+/* 基金表 → 月投入 → 月定投 整条联动（频率栏与月投入栏共用同一套刷新） */
+function syncFundAmounts() {
+  [...document.querySelectorAll('[data-kind="fund"]')].forEach((r, i) => {
+    const inp = r.querySelector('[data-f="perMonth"]');
+    const v = inp ? parseFloat(inp.value) : NaN;
+    if (CFG.funds[i] && isFinite(v)) CFG.funds[i].perMonth = v;   // 同步内存，monthlyDCA() 才读得到新值
+  });
+  saveCfg();                                                       // 即改即存
+  const total = CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
+  const tot = document.getElementById("rulePlanTotal");
+  if (tot) tot.textContent = total;
+  // 自动模式下：月定投输入框实时跟着基金合计变
+  if (CFG.monthlyDCAAuto !== false) {
+    const m = document.getElementById("cf_monthlyDCA");
+    if (m) m.value = total;
+  }
+  refreshDcaLine();
+}
 /* 基础数字：改了就即时保存、即时联动，不用点保存、切 tab 也不丢 */
 VIEW.addEventListener("input", e => {
   const el = e.target;
@@ -1364,28 +1382,30 @@ VIEW.addEventListener("input", e => {
     const v = parseFloat(el.value);
     if (isFinite(v)) { CFG[el.dataset.cf] = v; saveCfg(); }   // 总资产/弹药/应急金/月定投：即改即存
     if (el.id === "cf_monthlyDCA") {
+      CFG.monthlyDCAAuto = false;                               // 直接改数字→真切手动（原来只改了勾选框、模式没切，手填值被忽略）
       const auto = document.getElementById("cf_monthlyDCAAuto");
-      if (auto) auto.checked = false;                          // 直接改数字→切手动
+      if (auto) auto.checked = false;
       refreshDcaLine();
     }
   }
-  // 改基金月投入：实时同步内存 + 合计 + 三口径（设置页/纪律页共用同一套输入框）
-  if (el.matches && el.matches('[data-kind="fund"] [data-f="perMonth"]')) {
-    [...document.querySelectorAll('[data-kind="fund"]')].forEach((r, i) => {
-      const inp = r.querySelector('[data-f="perMonth"]');
-      const v = inp ? parseFloat(inp.value) : NaN;
-      if (CFG.funds[i] && isFinite(v)) CFG.funds[i].perMonth = v;   // 同步内存，monthlyDCA() 才读得到新值
-    });
-    saveCfg();                                                       // 即改即存
-    const total = CFG.funds.reduce((s, f) => s + (Number(f.perMonth) || 0), 0);
-    const tot = document.getElementById("rulePlanTotal");
-    if (tot) tot.textContent = total;
-    // 自动模式下：改基金投入，月定投输入框实时跟着变
-    if (CFG.monthlyDCAAuto !== false) {
-      const m = document.getElementById("cf_monthlyDCA");
-      if (m) m.value = total;
+  // 改基金「频率」：自动按频率折算月投入覆盖该行月投入格，再走整条联动
+  if (el.matches && el.matches('[data-kind="fund"] [data-f="freq"]')) {
+    const row = el.closest('[data-kind="fund"]');
+    const pmEl = row && row.querySelector('[data-f="perMonth"]');
+    if (pmEl) {
+      pmEl.value = perMonthFromFreq(el.value);                 // 每日×21 / 每周×4.33 / 每月×1
+      // 改频率即代表"按频率自动算"：若月定投此前被锁成手动，切回自动，否则总数不会变
+      if (CFG.monthlyDCAAuto === false) {
+        CFG.monthlyDCAAuto = true;
+        const auto = document.getElementById("cf_monthlyDCAAuto");
+        if (auto) auto.checked = true;
+      }
+      syncFundAmounts();
     }
-    refreshDcaLine();
+  }
+  // 改基金「月投入」：实时同步内存 + 合计 + 三口径（设置页/纪律页共用同一套输入框）
+  if (el.matches && el.matches('[data-kind="fund"] [data-f="perMonth"]')) {
+    syncFundAmounts();
   }
 });
 VIEW.addEventListener("change", e => {
