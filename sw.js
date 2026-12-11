@@ -1,5 +1,5 @@
 /* 定投工作台 service worker —— 让「添加到主屏幕」后以独立 App 形式打开，并支持离线看缓存 */
-const CACHE = "dca-workbench-v13";
+const CACHE = "dca-workbench-v14";
 const SHELL = [
   "./",
   "./index.html",

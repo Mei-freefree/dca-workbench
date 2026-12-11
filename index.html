@@ -125,8 +125,11 @@ const CFG = {
       klineCode: "usNDX", klineApi: "usfqkline",   // 美股日线必须用 usfqkline（fqkline 只回1行）
       levels: [[25,10],[30,10],[35,10],[40,10]] },
     ai50: { label: "易方达人工智能", code: "012733", cap: 150,
-      quoteCode: "sh000510",   // 腾讯实时行情代码，同 A500 复用（人工智能也在沪深交易）
-      klineCode: "sh000510", klineApi: "fqkline",  // 日线：页面自己取，算52周高，不靠GitHub
+      // 012733=易方达中证人工智能主题ETF联接A，跟踪中证人工智能主题指数(930713)。
+      // 930713 在腾讯接口是空数据；改用其对应场内ETF 159819 的走势替代，二者同源。
+      // 之前误用 sh000510（中证A500指数）→ 页面把 A500 的数据当成人工智能显示，已纠正。
+      quoteCode: "sz159819",
+      klineCode: "sz159819", klineApi: "fqkline",
       levels: [[6,10],[12,20],[20,30],[30,40],[40,50]] }
   },
   // 双轨定投（可多条）：把某只基金从「手动补仓」改为「条件定投开关」
@@ -178,8 +181,12 @@ Object.assign(CFG, load(K_CFG, {}));
 Object.keys(FACTORY_TARGETS).forEach(k => {
   const f = FACTORY_TARGETS[k], cur = CFG.targets[k];
   if (!cur || typeof cur !== "object") return;   // 用户主动删掉的标的，不复活
+  // 数据源字段属于技术配置、不是用户规则：一律以出厂快照为准强制覆盖。
+  // 这样修正源码里的数据源后（如 ai50 从错误的 sh000510 改回 sz159819），
+  // 老存档里的旧代码不会盖掉新值，用户无需清缓存即可生效。
+  // label/cap/levels 等用户可调规则仍然保留旧存档值。
   ["quoteCode", "klineCode", "klineApi"].forEach(field => {
-    if (cur[field] == null && f[field] != null) cur[field] = f[field];
+    if (f[field] != null) cur[field] = f[field];
   });
 });
 /* 自愈守卫：双轨/月定投自动开关是后加的字段，旧存档可能缺或被改坏。
@@ -1062,7 +1069,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261209heal13";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261211ai";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
