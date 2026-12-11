@@ -123,7 +123,11 @@ const CFG = {
     ndx:  { label: "纳斯达克100", code: "019172 平替", cap: 40,
       // 美股在北京时间 14:25 尚未开盘，无当日实时，沿用隔夜收盘
       klineCode: "usNDX", klineApi: "usfqkline",   // 美股日线必须用 usfqkline（fqkline 只回1行）
-      levels: [[25,10],[30,10],[35,10],[40,10]] }
+      levels: [[25,10],[30,10],[35,10],[40,10]] },
+    ai50: { label: "易方达人工智能", code: "012733", cap: 150,
+      quoteCode: "sh000510",   // 腾讯实时行情代码，同 A500 复用（人工智能也在沪深交易）
+      klineCode: "sh000510", klineApi: "fqkline",  // 日线：页面自己取，算52周高，不靠GitHub
+      levels: [[6,10],[12,20],[20,30],[30,40],[40,50]] }
   },
   // 双轨定投（可多条）：把某只基金从「手动补仓」改为「条件定投开关」
   // 单轨=只投 baseFund；双轨=再叠加 fund（走 source 资金）
@@ -1058,7 +1062,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261209heal";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261209heal13";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
