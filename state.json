@@ -7,7 +7,7 @@
       "state": "double"
     }
   },
-  "lastRun": "2026-12-15 10:23:54",
+  "lastRun": "2026-12-15 10:50:10",
   "navs": {
     "002849": {
       "dwjz": 2.7168,
@@ -49,13 +49,13 @@
   "snapshot": {
     "a500": {
       "asOf": "2026-12-15",
-      "close": 4803.7,
-      "dd": 24.63,
+      "close": 4811.77,
+      "dd": 24.5,
       "high": 6373.56,
       "highDate": "2026-06-22",
       "live": true,
       "quote": "intraday",
-      "quoteTime": "10:23",
+      "quoteTime": "10:50",
       "src": "sina"
     },
     "ndx": {
