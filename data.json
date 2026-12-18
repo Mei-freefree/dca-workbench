@@ -1,21 +1,21 @@
 {
-  "generated": "2026-12-17 21:49 UTC",
-  "lastRun": "2026-12-17 21:49:24",
+  "generated": "2026-12-18 21:09 UTC",
+  "lastRun": "2026-12-18 21:09:13",
   "targets": {
     "a500": {
       "label": "中证A500",
       "fund": "022459",
-      "asOf": "2026-12-17",
-      "close": 4816.97,
+      "asOf": "2026-12-18",
+      "close": 4806.24,
       "high": 6373.56,
       "highDate": "2026-06-22",
-      "dd": 24.42,
+      "dd": 24.59,
       "quote": "close",
       "quoteTime": "",
       "live": true,
       "next": 30,
       "nextPrice": 4461.49,
-      "dropToNext": 7.38,
+      "dropToNext": 7.17,
       "used": 0,
       "cap": 400,
       "consumed": [
@@ -27,21 +27,21 @@
     "ndx": {
       "label": "纳斯达克100",
       "fund": "019172",
-      "asOf": "2026-12-16",
-      "close": 26252.68,
+      "asOf": "2026-12-17",
+      "close": 27406.29,
       "high": 31224.47,
       "highDate": "2026-10-06",
-      "dd": 15.92,
+      "dd": 12.23,
       "quote": "close",
       "quoteTime": "",
       "live": false,
       "next": 25,
       "nextPrice": 23418.35,
-      "dropToNext": 10.8,
+      "dropToNext": 14.55,
       "used": 0,
       "cap": 40,
       "consumed": []
     }
   },
-  "asOf": "2026-12-17"
+  "asOf": "2026-12-18"
 }
