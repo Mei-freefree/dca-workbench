@@ -125,11 +125,17 @@ const CFG = {
       klineCode: "usNDX", klineApi: "usfqkline",   // 美股日线必须用 usfqkline（fqkline 只回1行）
       levels: [[25,10],[30,10],[35,10],[40,10]] },
     ai50: { label: "易方达人工智能", code: "012733", cap: 150,
-      // 012733=易方达中证人工智能主题ETF联接A，跟踪中证人工智能主题指数(930713)。
-      // 930713 在腾讯接口是空数据；改用其对应场内ETF 159819 的走势替代，二者同源。
-      // 之前误用 sh000510（中证A500指数）→ 页面把 A500 的数据当成人工智能显示，已纠正。
-      quoteCode: "sz159819",
-      klineCode: "sz159819", klineApi: "fqkline",
+      // 真指数 930713（CS人工智）：腾讯 q=cs930713 取实时现价(f[3])，网页 <script> 跨域可取。
+      // 52周高：腾讯不给该指数完整日线（只回1行），改用东财日线 JSONP（页面已支持 eastmoney 分支），
+      //   每天自动算 52 周滚动高（收盘价口径），和 A500/纳指一样不再写死。已验证：2026-12-15 算出
+      //   7668.91（2026-06-30），与旧静态值一致；创新高后会自动滚动，无需人工改。
+      //   绝不用腾讯 f[67]——那是盘中最高价口径(7808.44/07-01)，会虚假触发深档。
+      // 012733=易方达中证人工智能主题ETF联接A，跟踪的正是该指数。
+      quoteCode: "cs930713",
+      klineCode: "2.930713", klineApi: "eastmoney",   // 东财日线：每天自动算52周高
+      // AI 于 2026-12-15 才纳入手动补仓纪律，当时回撤已达39.55%，6/12/20/30档早已跌破。
+      // 按「不追认已跌破浅档」原则，这几档记为已消化，不补；只有新破 40% 才首次触发。
+      startConsumed: [6,12,20,30],
       levels: [[6,10],[12,20],[20,30],[30,40],[40,50]] }
   },
   // 双轨定投（可多条）：把某只基金从「手动补仓」改为「条件定投开关」
@@ -182,11 +188,11 @@ Object.keys(FACTORY_TARGETS).forEach(k => {
   const f = FACTORY_TARGETS[k], cur = CFG.targets[k];
   if (!cur || typeof cur !== "object") return;   // 用户主动删掉的标的，不复活
   // 数据源字段属于技术配置、不是用户规则：一律以出厂快照为准强制覆盖。
-  // 这样修正源码里的数据源后（如 ai50 从错误的 sh000510 改回 sz159819），
-  // 老存档里的旧代码不会盖掉新值，用户无需清缓存即可生效。
-  // label/cap/levels 等用户可调规则仍然保留旧存档值。
-  ["quoteCode", "klineCode", "klineApi"].forEach(field => {
+  // 出厂有的字段强制写回新值；出厂已删掉的字段则从旧存档删除，
+  // 避免残留旧配置继续作怪。label/cap/levels 等用户可调规则仍保留旧存档值。
+  ["quoteCode", "klineCode", "klineApi", "quoteHigh", "staticHigh", "staticHighDate", "startConsumed"].forEach(field => {
     if (f[field] != null) cur[field] = f[field];
+    else if (cur[field] != null) delete cur[field];
   });
 });
 /* 自愈守卫：双轨/月定投自动开关是后加的字段，旧存档可能缺或被改坏。
@@ -219,12 +225,25 @@ const CFG_DEFAULT = JSON.parse(JSON.stringify(CFG));
 /* 新增标的时保证 DATA / 额度桶这些结构存在 */
 Object.keys(CFG.targets).forEach(k => {
   if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
+  // 真指数静态基准：无日线源时也要有收盘口径52周高，避免 dd()=0 漏报档位。
+  if (CFG.targets[k].staticHigh) {
+    DATA[k].high = CFG.targets[k].staticHigh;
+    if (CFG.targets[k].staticHighDate) DATA[k].highDate = CFG.targets[k].staticHighDate;
+  }
   if (!DATA.used) DATA.used = {};
   if (!DATA.consumed) DATA.consumed = {};
   if (!DATA.marked) DATA.marked = {};
   if (DATA.used[k] == null) DATA.used[k] = 0;
   if (!DATA.consumed[k]) DATA.consumed[k] = [];
   if (!DATA.marked[k]) DATA.marked[k] = [];
+  // 新纳入纪律的标的：把启用时已跌破的浅档一次性记为已消化（不追认浅档）。
+  // 用一个专属标记位保证只注入一次，之后用户手动复位/删除档位后不再重复注入。
+  const sc = CFG.targets[k].startConsumed;
+  const seedFlag = "_seeded_" + k;
+  if (Array.isArray(sc) && !DATA[seedFlag]) {
+    sc.forEach(lv => { if (!DATA.consumed[k].includes(lv)) DATA.consumed[k].push(lv); });
+    DATA[seedFlag] = true;
+  }
 });
 /* DATA 旧格式迁移：DATA.dual(单对象) → DATA.duals[key] */
 if (!DATA.duals || typeof DATA.duals !== "object") DATA.duals = {};
@@ -952,7 +971,8 @@ function pageSettings() {
     return `<div class="card" data-target="${key}">
       <div class="h">补仓标的 · ${esc(t.label)}</div>
       <div class="field"><label>名称</label><input class="inp" data-tf="label" value="${esc(t.label)}"></div>
-      <div class="field"><label>代码</label><input class="inp" data-tf="code" value="${esc(t.code || "")}"></div>
+      <div class="field"><label>代码</label><input class="inp" data-tf="code" value="${esc(t.code || "")}" placeholder="6位基金代码"></div>
+      <div class="tiny" style="margin:-2px 0 8px">填 6 位基金代码（或与定投列表同名），页面每天自动取该基金净值算回撤，无需配数据源。</div>
       <div class="field"><label>月封顶(元)</label><input class="inp" data-tf="cap" value="${t.cap}"></div>
       <div class="tiny" style="margin:10px 0 6px">档位：回撤达 <b>X%</b> → 补 <b>Y 元</b></div>
       ${lvRows}
@@ -1069,7 +1089,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261211fq";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261219ri1";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1457,13 +1477,19 @@ function inTradingWindow() {
   return (m >= 9 * 60 + 30 && m <= 11 * 60 + 30) || (m >= 13 * 60 && m <= 15 * 60);
 }
 function applyLiveQuote() {
-  const codes = Object.keys(CFG.targets).filter(k => CFG.targets[k].quoteCode);
-  if (!codes.length || !inTradingWindow()) return Promise.resolve(false);
+  const allCodes = Object.keys(CFG.targets).filter(k => CFG.targets[k].quoteCode);
+  if (!allCodes.length) return Promise.resolve(false);
+  const trading = inTradingWindow();
+  // 所有有实时报价的标的（A500、AI）：只在交易时段用盘中价替换 close、不动日线算出的52周高。
+  // 52周高一律由 applyKline 每天自动算（AI 走东财日线），不再写死。
+  const codes = allCodes.filter(k => trading);
+  if (!codes.length) return Promise.resolve(false);
   let done = 0;
   return new Promise(resolve => {
     let changed = false;
     codes.forEach(k => {
-      const code = CFG.targets[k].quoteCode;
+      const tk = CFG.targets[k];
+      const code = tk.quoteCode;
       const s = document.createElement("script");
       s.charset = "gbk";
       s.src = "https://qt.gtimg.cn/q=" + code + "&_=" + Date.now();
@@ -1478,11 +1504,14 @@ function applyLiveQuote() {
           const bj = beijingNow();
           const todayStr = bj.getFullYear() + "-" + String(bj.getMonth() + 1).padStart(2, "0") +
             "-" + String(bj.getDate()).padStart(2, "0");
-          if (isFinite(price) && price > 0 && ymd === todayStr && DATA[k] && DATA[k].high > 0) {
-            DATA[k].close = price;                            // 只用盘中价替换当前值，52 周高不变
-            DATA[k].quote = "intraday";
-            DATA[k].quoteTime = hhmm;
-            changed = true;
+          if (isFinite(price) && price > 0 && DATA[k]) {
+            if (trading && ymd === todayStr && DATA[k].high > 0) {
+              DATA[k].close = price;                          // 只用盘中价替换当前值，52 周高不变（由日线每天算）
+              DATA[k].quote = "intraday";
+              DATA[k].quoteTime = hhmm;
+              if (ymd && (!DATA.asOf || ymd > DATA.asOf)) DATA.asOf = ymd;
+              changed = true;
+            }
           }
         } catch (e) { /* 解析失败就保留原值 */ }
         if (++done === codes.length) {
@@ -1500,30 +1529,81 @@ function applyLiveQuote() {
   });
 }
 
-/* ===== 自取腾讯日线：页面每天自己算 52 周高与最新收盘，不再等 GitHub 定时任务 =====
-   日线接口是 JSONP（_var=xxx 变量赋值），可用 <script src> 跨域加载。
+/* ===== 自取日线/基金净值：页面每天自己算 52 周高与最新收盘，不再等 GitHub 定时任务 =====
    只更新 close/high/asOf，不碰 used/consumed（额度以本地记账为准）。
-   A500 用 fqkline，纳指美股必须用 usfqkline（fqkline 只回 1 行）。 */
+   三类数据源：
+   - 腾讯 fqkline/usfqkline（_var 变量赋值）：A500 用 fqkline，纳指美股用 usfqkline。
+   - 东财真指数 JSONP（cb 回调）：如 CS人工智 2.930713。
+   - 东财基金净值（pingzhongdata/<code>.js，全局变量 Data_netWorthTrend）：
+     手动新增的基金标的（无 klineCode）只要填了 6 位基金代码，或名称能对上定投列表里的基金，
+     就自动取该基金自己的单位净值，算 52 周高与最新净值——不必绑指数、不必额外配置数据源。 */
+/* 推断手动新增标的的基金代码：优先标的自己的 6 位代码，否则按名称在定投列表里找 */
+function fundCodeOf(tk) {
+  if (!tk || tk.klineCode) return null;
+  const c = String(tk.code || "").replace(/\D/g, "");
+  if (/^\d{6}$/.test(c)) return c;
+  const nm = String(tk.label || "").replace(/\s/g, "");
+  if (!nm) return null;
+  const f = (CFG.funds || []).find(f => {
+    const fn = String(f.name || "").replace(/\s/g, "");
+    const fc = String(f.code || "").replace(/\D/g, "");
+    return (fn && (fn.indexOf(nm) >= 0 || nm.indexOf(fn) >= 0)) || fc === c;
+  });
+  return f ? String(f.code).replace(/\D/g, "") : null;
+}
+const fundDate = t => { const dt = new Date(t); return dt.getFullYear() + "-" +
+  String(dt.getMonth() + 1).padStart(2, "0") + "-" + String(dt.getDate()).padStart(2, "0"); };
 function applyKline() {
-  const keys = Object.keys(CFG.targets).filter(k => CFG.targets[k].klineCode);
+  const keys = Object.keys(CFG.targets).filter(k => CFG.targets[k].klineCode || fundCodeOf(CFG.targets[k]));
   if (!keys.length) return Promise.resolve(false);
   let done = 0, changed = false;
   return new Promise(resolve => {
     keys.forEach((k, idx) => {
       const tk = CFG.targets[k];
+      const fundCode = tk.klineCode ? null : fundCodeOf(tk);   // 基金净值源
       const varName = "kline_" + k + "_" + idx;          // 每个标的独立变量，避免并行冲突
       const s = document.createElement("script");
       s.charset = "utf-8";
-      s.src = "https://web.ifzq.gtimg.cn/appstock/app/" + tk.klineApi +
-              "/get?_var=" + varName + "&param=" + tk.klineCode + ",day,,,300,qfq&_=" + Date.now();
+      if (fundCode) {
+        // 基金净值：东财 pingzhongdata，全局变量 Data_netWorthTrend（单位净值，与支付宝一致）。
+        // 当前基金标的少，onload 一到就同步读出配对，避免多标的并行时全局变量互相覆盖。
+        s.src = "https://fund.eastmoney.com/pingzhongdata/" + fundCode + ".js?_=" + Date.now();
+      } else if (tk.klineApi === "eastmoney") {
+        // 东方财富：真指数用 secid（如 2.930713），JSONP 机制是「调用 cb 指定的全局函数并传入数据」，
+        // 不是 _var 变量赋值。先定义该回调把结果暂存，onload 时再统一读取。
+        window[varName] = function(d) { window[varName + "_result"] = d; };
+        s.src = "https://push2his.eastmoney.com/api/qt/stock/kline/get" +
+                "?secid=" + tk.klineCode +
+                "&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f53&klt=101&fqt=0&beg=0&end=20500101&lmt=300" +
+                "&cb=" + varName + "&_=" + Date.now();
+      } else {
+        // 腾讯：fqkline/usfqkline，_var 变量赋值，返回 data[code].day/qfqday=[[日期,开,收,...],...]
+        s.src = "https://web.ifzq.gtimg.cn/appstock/app/" + tk.klineApi +
+                "/get?_var=" + varName + "&param=" + tk.klineCode + ",day,,,300,qfq&_=" + Date.now();
+      }
       s.onload = () => {
         try {
-          const d = window[varName];
-          const node = d && d.data && d.data[tk.klineCode];
-          const day = node && (node.day || node.qfqday) || [];
-          // 保留日期与收盘的配对再过滤，避免 filter 后下标错位导致 highDate/asOf 指错日
-          const pairs = day.map(r => ({ d: r[0], c: parseFloat(r[2]) }))
-                           .filter(p => isFinite(p.c) && p.c > 0);
+          let pairs = [];
+          if (fundCode) {
+            // 基金净值：Data_netWorthTrend 每项 {x:毫秒时间戳, y:单位净值}
+            const nw = window.Data_netWorthTrend || [];
+            pairs = nw.map(x => ({ d: fundDate(x.x), c: parseFloat(x.y) }))
+                      .filter(p => isFinite(p.c) && p.c > 0);
+          } else {
+            // 东财走回调暂存结果，腾讯走 _var 变量赋值
+            const d = window[varName + "_result"] || window[varName];
+            if (tk.klineApi === "eastmoney") {
+              // 东财：klines 每项 "YYYY-MM-DD,收盘价"
+              const kl = d && d.data && d.data.klines || [];
+              pairs = kl.map(row => { const a = row.split(","); return { d: a[0], c: parseFloat(a[1]) }; })
+                        .filter(p => isFinite(p.c) && p.c > 0);
+            } else {
+              const node = d && d.data && d.data[tk.klineCode];
+              const day = node && (node.day || node.qfqday) || [];
+              pairs = day.map(r => ({ d: r[0], c: parseFloat(r[2]) }))
+                         .filter(p => isFinite(p.c) && p.c > 0);
+            }
+          }
           if (pairs.length) {
             const win = pairs.slice(-252);                // 最近 252 个完整收盘 = 52 周滚动
             const hi = Math.max.apply(null, win.map(p => p.c));
