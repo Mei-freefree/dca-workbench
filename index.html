@@ -262,6 +262,12 @@ CFG.duals.forEach(d => {
     code: (d.fund || "") + " 平替", cap: 40,
     levels: [[25,10],[30,10],[35,10],[40,10]]
   };
+  // 加载时同步：用户可能已经在「补仓标的」里把 code 换成新平替（如 160213），
+  // 但双轨 fund 还停在旧代码（019172）。以标的 code 的 6 位基金号为准纠正，
+  // 保证提醒文案与一键恢复都跟新代码走。标的没 code 时不动，避免误清。
+  const tg = CFG.targets[d.key];
+  const m = tg && String(tg.code || "").match(/\d{6}/);
+  if (m && m[0] !== d.fund) d.fund = m[0];
 });
 const CFG_DEFAULT = JSON.parse(JSON.stringify(CFG));
 /* 新增标的时保证 DATA / 额度桶这些结构存在 */
@@ -999,6 +1005,15 @@ function collectCfg() {
       };
     });
   }
+  // 自动同步：双轨的叠加基金代码跟随对应补仓标的的代码。
+  // 换平替基金（如 019172→160213）时，只改「补仓标的」的 code 即可，
+  // 双轨提醒文案与一键恢复不会再停留在旧代码上。取 code 里的 6 位基金号。
+  (CFG.duals || []).forEach(d => {
+    const t = CFG.targets[d.key];
+    if (!t) return;
+    const m = String(t.code || "").match(/\d{6}/);
+    if (m && m[0] !== d.fund) d.fund = m[0];
+  });
 }
 const saveCfg = () => save(K_CFG, CFG);
 
@@ -1145,7 +1160,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220b";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220c";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
