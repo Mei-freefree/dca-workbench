@@ -224,10 +224,12 @@ function indexSourceForTarget(t) {
   if (/黄金ETF|黄金/.test(nm)) return FUND_INDEX["000218"];
   return null;
 }
-/* 已手动配置 klineCode 的不动；未配置且能（按代码或名称）对应指数的，补回指数源。 */
+/* 能（按代码或名称）明确对应指数的标的，强制绑定指数源——即使旧存档残留了错误的
+   klineCode/quoteCode（例如删掉重加、或早期误存成基金净值口径）也要纠正，否则会退化成
+   基金净值、价格停在净值上不再更新。主动基金匹配不到 src，不受影响，继续走净值。 */
 Object.keys(CFG.targets).forEach(k => {
   const t = CFG.targets[k];
-  if (!t || typeof t !== "object" || t.klineCode) return;
+  if (!t || typeof t !== "object") return;
   const src = indexSourceForTarget(t);
   if (src) Object.assign(t, src);
 });
