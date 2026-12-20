@@ -107,7 +107,7 @@ details summary::-webkit-details-marker{display:none}
    做法：每次升级把 APP_VERSION 改掉；页面加载时发现本地记录的不是本版本，
    就清掉 Cache Storage 里的旧缓存并强制从网络重载一次（带 _v 参数绕开 CDN 缓存）。
    版本号写进 localStorage，reload 后一致就不再触发，不会死循环。 */
-const APP_VERSION = "20261220g";
+const APP_VERSION = "20261220h";
 (function versionSentinel() {
   try {
     const KEY = "dca.boot.version";
@@ -173,9 +173,9 @@ const CFG = {
 
 /* ============ 2. 数据（可手动改，未来由 Actions 写入） ============ */
 const DEFAULT_DATA = {
-  asOf: "2026-11-20",
-  a500: { close: 4693.28, high: 6373.56 },
-  ndx:  { close: 25028.98, high: 31224.47 },
+  asOf: "2026-12-18",
+  a500: { close: 4806.24, high: 6373.56 },
+  ndx:  { close: 27826.76, high: 31224.47 },
   // 已知已消化的档位（A500 在 11 月已补过 6/12/20 三档，合计 400）
   consumed: { a500: [6, 12, 20], ndx: [] },
   // 本月已用额度，按月重置
@@ -204,15 +204,15 @@ let DATA = load(K_DATA, DEFAULT_DATA);
 let CLOUD_DATA = null;
 const INDEX_MIN_CLOSE = { "sh000510": 1000, "usNDX": 10000, "2.930713": 1000 };
 const INDEX_FALLBACK = {
-  a500: { close: 4693.28, high: 6373.56 },
-  ndx:  { close: 25028.98, high: 31224.47 },
+  a500: { close: 4806.24, high: 6373.56 },
+  ndx:  { close: 27826.76, high: 31224.47 },
   ai50: { close: 4732.09, high: 7668.91 }
 };
 /* 按数据源口径的兜底：删标的重建后 key 可能是 t+时间戳（不是 ndx/a500/ai50），
    按 key 的 INDEX_FALLBACK 取不到；这里按 klineCode 兜底，任何 key 都能补回权威值。 */
 const INDEX_FALLBACK_BY_SOURCE = {
-  "sh000510": { close: 4693.28, high: 6373.56 },
-  "usNDX":    { close: 25028.98, high: 31224.47 },
+  "sh000510": { close: 4806.24, high: 6373.56 },
+  "usNDX":    { close: 27826.76, high: 31224.47 },
   "2.930713": { close: 4732.09, high: 7668.91 }
 };
 /* 日线源 → 云端 data.json 的标准 key（云端 targets 只有 a500/ndx/ai50）。
@@ -1242,7 +1242,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220g";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220h";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1608,13 +1608,32 @@ function applyAutoData(auto) {
   // 但有个真实 bug：若某标的被误取成基金净值（如 160213 的 close=1.5），净值日期会把本机
   // asOf 顶到云端之后，于是这里直接 return false，云端正确点位（纳指 2.7万）永远进不来，
   // 净值就卡死。修正：只要任一「有指数映射」的标的 close 明显是净值(<100)，就强制继续走云端覆盖。
-  const navStuck = Object.keys(auto.targets).some(k =>
-    CFG.targets[k] && indexSourceForTarget(CFG.targets[k]) && DATA[k] &&
-    DATA[k].close > 0 && DATA[k].close < 100);
-  if (auto.asOf && DATA.asOf && auto.asOf < DATA.asOf && !navStuck) return false;
-  Object.keys(auto.targets).forEach(k => {
-    const t = auto.targets[k] || {};
-    if (!(k in CFG.targets)) return;                     // 页面里没有这只标的就跳过
+  // 防倒退守卫：本机手填且更新的数据不覆盖。但指数标的点位是自动算的（用户不会手填），
+  // 一律以云端权威值为准——否则写死的旧兜底值会永远卡住，云端最新点位进不来。
+  // 只有「非指数标的 + 本机手动保存 + 本机日期更新」才拦。
+  const manualNewer = auto.asOf && DATA.asOf && auto.asOf < DATA.asOf &&
+    Object.keys(auto.targets).some(k => CFG.targets[k] && !indexSourceForTarget(CFG.targets[k]) &&
+      DATA[k] && DATA.src === "manual");
+  if (manualNewer) return false;
+  Object.keys(auto.targets).forEach(cloudKey => {
+    const t = auto.targets[cloudKey] || {};
+    // 云端 key 固定是 a500/ndx/ai50；删标的重建后 App 里的 key 可能变成 t+时间戳，
+    // 直接按 key 匹配会漏掉、落回写死的旧兜底值。按指数源(klineCode)或基金代码反查
+    // App 里真正承载该标的的 key，保证云端点位一定能覆盖进去。
+    let k = cloudKey;
+    if (!(k in CFG.targets)) {
+      const cloudSrc = indexSourceForCode(t.fund);
+      const cloudFund = String(t.fund || "").replace(/\D/g, "");
+      k = Object.keys(CFG.targets).find(cand => {
+        const ct = CFG.targets[cand];
+        if (!ct || typeof ct !== "object") return false;
+        const src = indexSourceForTarget(ct);
+        if (cloudSrc && src && src.klineCode === cloudSrc.klineCode) return true;
+        const c = String(ct.code || "").replace(/\D/g, "");
+        return c && c === cloudFund;
+      }) || null;
+    }
+    if (!k || !(k in CFG.targets)) return;                     // 页面里确实没有这只标的就跳过
     DATA[k] = DATA[k] || { close: 0, high: 0 };
     if (t.close > 0 && t.high > 0) { DATA[k].close = t.close; DATA[k].high = t.high; }
     DATA[k].quote = t.quote || "close";
