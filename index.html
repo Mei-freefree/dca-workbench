@@ -101,6 +101,29 @@ details summary::-webkit-details-marker{display:none}
 <script>
 "use strict";
 
+/* ===== 版本哨兵 =====
+   老问题：App（WebView 壳）里 Service Worker 把旧版 index.html 缓存锁住，
+   页面程序一直是旧的（没有 close=0 兜底、净值显示 0），data.json 却是新的。
+   做法：每次升级把 APP_VERSION 改掉；页面加载时发现本地记录的不是本版本，
+   就清掉 Cache Storage 里的旧缓存并强制从网络重载一次（带 _v 参数绕开 CDN 缓存）。
+   版本号写进 localStorage，reload 后一致就不再触发，不会死循环。 */
+const APP_VERSION = "20261220g";
+(function versionSentinel() {
+  try {
+    const KEY = "dca.boot.version";
+    if (localStorage.getItem(KEY) !== APP_VERSION) {
+      localStorage.setItem(KEY, APP_VERSION);
+      if ("caches" in window) {
+        caches.keys().then(ks => Promise.all(ks.map(k => caches.delete(k)))).catch(() => {});
+      }
+      const u = new URL(location.href);
+      u.searchParams.set("_v", APP_VERSION);
+      location.replace(u.toString());
+      return;
+    }
+  } catch (e) {}
+})();
+
 /* ============ 1. 配置：只改这里 ============ */
 const CFG = {
   totalAssets: 0,
@@ -185,6 +208,16 @@ const INDEX_FALLBACK = {
   ndx:  { close: 25028.98, high: 31224.47 },
   ai50: { close: 4732.09, high: 7668.91 }
 };
+/* 按数据源口径的兜底：删标的重建后 key 可能是 t+时间戳（不是 ndx/a500/ai50），
+   按 key 的 INDEX_FALLBACK 取不到；这里按 klineCode 兜底，任何 key 都能补回权威值。 */
+const INDEX_FALLBACK_BY_SOURCE = {
+  "sh000510": { close: 4693.28, high: 6373.56 },
+  "usNDX":    { close: 25028.98, high: 31224.47 },
+  "2.930713": { close: 4732.09, high: 7668.91 }
+};
+/* 日线源 → 云端 data.json 的标准 key（云端 targets 只有 a500/ndx/ai50）。
+   删标的重建后 key 可能是 t+时间戳，靠这个反查才能拿到云端最新权威值。 */
+const SOURCE_TO_KEY = { "sh000510": "a500", "usNDX": "ndx", "2.930713": "ai50" };
 function minCloseFor(tk, key) {
   if (!tk) return 0;
   // 按标准 key 兜底最可靠——即使 App 里 code/label 被改乱（如 160213），key 通常还在
@@ -1189,9 +1222,15 @@ function render() {
     const tk = CFG.targets[k];
     const min = minCloseFor(tk, k);
     if (!min || !DATA[k]) return;
-    if (DATA[k].close > 0 && DATA[k].close < min) {
-      const cloud = CLOUD_DATA && CLOUD_DATA.targets && CLOUD_DATA.targets[k];
-      const fb = INDEX_FALLBACK[k] || {};
+    // close=0（删标的重建后没取到日线）或低于量级下限，都要兜底。
+    // 旧逻辑 `close>0 && close<min` 恰好把 0 漏掉，导致重建后显示 0 读不到数据。
+    const bad = !(DATA[k].close > 0) || DATA[k].close < min;
+    if (bad) {
+      // key 被改成 t+时间戳时，按数据源反查标准 key（云端 targets 只有 a500/ndx/ai50）
+      const srccode = (indexSourceForTarget(tk) || {}).klineCode || tk.klineCode || "";
+      const stdKey = SOURCE_TO_KEY[srccode] || k;
+      const cloud = CLOUD_DATA && CLOUD_DATA.targets && (CLOUD_DATA.targets[k] || CLOUD_DATA.targets[stdKey]);
+      const fb = INDEX_FALLBACK[k] || INDEX_FALLBACK[stdKey] || INDEX_FALLBACK_BY_SOURCE[srccode] || {};
       DATA[k].close = (cloud && cloud.close > min) ? cloud.close : (fb.close || DATA[k].close);
       if (!(DATA[k].high > min)) DATA[k].high = (cloud && cloud.high > min) ? cloud.high : (fb.high || DATA[k].high);
       DATA[k].quote = "close";
@@ -1203,7 +1242,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220f";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220g";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1258,8 +1297,15 @@ VIEW.addEventListener("click", e => {
         CFG.targets[rk] = { label: dc.baseLabel, code: dc.fund + " 平替", cap: 40,
           levels: [[25,10],[30,10],[35,10],[40,10]] };
       }
+      // 恢复时立刻按基金代码绑定指数数据源（klineCode/klineApi/quoteCode）。
+      // 这些字段原本只在页面加载时自动绑定一次，运行时恢复不会重跑，
+      // 不补的话 applyKline 会跳过 → close 停在 0 → 显示 0 读不到数据。
+      const src = indexSourceForTarget(CFG.targets[rk]);
+      if (src) Object.assign(CFG.targets[rk], src);
     }
-    save(K_CFG, CFG); ensureData(); save(K_DATA, DATA); render(); return;
+    save(K_CFG, CFG); ensureData(); save(K_DATA, DATA);
+    // 数据源补齐后重新取一次日线，让恢复的标的立刻拿到最新收盘/52周高。
+    applyKline().then(() => { save(K_DATA, DATA); render(); }); render(); return;
   }
   const dualBtn = t.closest("[data-dualset]");
   if (dualBtn) {
