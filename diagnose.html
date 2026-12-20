@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>定投工作台 · 诊断</title>
+<style>
+  body{font-family:-apple-system,"PingFang SC",sans-serif;margin:0;padding:16px;background:#fafafa;color:#222;}
+  h1{font-size:18px;} .tip{font-size:13px;color:#666;margin-bottom:12px;}
+  pre{white-space:pre-wrap;word-break:break-all;background:#fff;border:1px solid #e3e3e3;border-radius:10px;padding:14px;font-size:13px;line-height:1.7;}
+  .big{font-size:15px;font-weight:bold;}
+</style>
+</head>
+<body>
+<h1>定投工作台 · 诊断页</h1>
+<div class="tip">把这个页面显示的全部内容截图发给助手即可（可往下滚动）。诊断只读，不改你任何数据。</div>
+<pre id="out">诊断中，请稍候（最多 ~25 秒）…</pre>
+<script>
+const out = document.getElementById('out');
+const lines = [];
+function say(k, v){ lines.push(k + '：' + v); out.textContent = lines.join('\n'); }
+
+say('诊断时间', new Date().toLocaleString('zh-CN'));
+say('打开方式', /Alpha|Android/i.test(navigator.userAgent) ? 'APK/WebView' : '普通浏览器');
+try { say('URL', location.href); } catch(e) {}
+try { say('UserAgent', navigator.userAgent.slice(0, 140)); } catch(e) {}
+
+// 1. 本地存的数字（最关键）
+['dca.data.v2','dca.cfg.v2'].forEach(k => {
+  let v = null;
+  try { v = localStorage.getItem(k); } catch(e) { v = '读取失败:' + e.message; }
+  if (v && v.length > 1600) v = v.slice(0, 1600) + '…(共' + v.length + '字)';
+  say('本地存储 ' + k, v || '(空)');
+});
+
+// 2. 线上 index.html 的版本
+fetch('./index.html?diag=' + Date.now(), {cache:'no-store'})
+  .then(r => r.text())
+  .then(t => say('线上index版本', (t.match(/20\d{6}[a-z]?/g)||[]).slice(0,3).join(' , ') || '未找到'))
+  .catch(e => say('线上index版本', '失败:' + e.message));
+
+// 3. 云端 data.json
+fetch('./data.json?diag=' + Date.now(), {cache:'no-store'})
+  .then(r => r.text())
+  .then(t => say('云端data.json', t.length > 900 ? t.slice(0, 900) + '…' : t))
+  .catch(e => say('云端data.json', '失败:' + e.message));
+
+// 4. 三个数据源连通性
+function testScript(name, url, check){
+  return new Promise(res => {
+    const s = document.createElement('script'); s.charset = 'utf-8';
+    let settled = false;
+    const finish = r => { if(settled) return; settled = true; clearTimeout(timer); s.remove(); res(name + ' = ' + r); };
+    const timer = setTimeout(() => finish('超时(8秒)'), 8000);
+    s.onload = () => { try { finish(check()); } catch(e) { finish('ERR ' + e.message); } };
+    s.onerror = () => finish('加载失败');
+    s.src = url + (url.indexOf('?')>=0 ? '&' : '?') + '_=' + Date.now();
+    document.head.appendChild(s);
+  });
+}
+(async () => {
+  say('━━ 数据源连通性 ━━', '');
+  say(await testScript('腾讯实时 usNDX', 'https://qt.gtimg.cn/q=usNDX',
+    () => window.v_usNDX ? String(window.v_usNDX).slice(0,120) : '无 v_usNDX'));
+  say(await testScript('腾讯日线 usNDX', 'https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?_var=dg_usndx&param=usNDX,day,,,300,qfq',
+    () => { const d = window.dg_usndx; if(!d) return '无 dg_usndx'; const n = d.data && d.data.usNDX; const day = n && (n.day || n.qfqday) || []; return '行数=' + day.length + ' 最新=' + (day.length ? JSON.stringify(day[day.length-1]).slice(0,90) : '无'); }));
+  say(await testScript('东财净值 160213', 'https://fund.eastmoney.com/pingzhongdata/160213.js',
+    () => { const a = window.Data_netWorthTrend || []; return '行数=' + a.length + ' 最新=' + (a.length ? a[a.length-1].y : '无'); }));
+  say('━━ 诊断完成 ━━', '请截图全部内容');
+})();
+</script>
+</body>
+</html>
