@@ -3,71 +3,76 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>定投工作台 · 诊断</title>
+<title>定投工作台 · 诊断 v3</title>
 <style>
   body{font-family:-apple-system,"PingFang SC",sans-serif;margin:0;padding:16px;background:#fafafa;color:#222;}
-  h1{font-size:18px;} .tip{font-size:13px;color:#666;margin-bottom:12px;}
-  pre{white-space:pre-wrap;word-break:break-all;background:#fff;border:1px solid #e3e3e3;border-radius:10px;padding:14px;font-size:13px;line-height:1.7;}
-  .big{font-size:15px;font-weight:bold;}
+  h1{font-size:19px;margin:0 0 10px;}
+  #verdict{font-size:17px;font-weight:bold;line-height:1.6;background:#fff;border:1px solid #e3e3e3;border-radius:10px;padding:14px;margin-bottom:12px;}
+  #copyBtn{font-size:16px;padding:12px 18px;width:100%;border:0;border-radius:10px;background:#1677ff;color:#fff;font-weight:bold;}
+  .tip{font-size:13px;color:#666;margin:10px 0;}
+  textarea{width:100%;height:360px;font-size:13px;line-height:1.6;box-sizing:border-box;border:1px solid #e3e3e3;border-radius:10px;padding:12px;margin-top:10px;}
+  iframe{width:1px;height:1px;border:0;opacity:0.01;position:absolute;left:-9999px;}
 </style>
 </head>
 <body>
-<h1>定投工作台 · 诊断页</h1>
-<div class="tip">把这个页面显示的全部内容截图发给助手即可（可往下滚动）。诊断只读，不改你任何数据。</div>
-<pre id="out">诊断中，请稍候（最多 ~25 秒）…</pre>
+<h1>定投工作台 · 诊断 v3</h1>
+<div id="verdict">诊断中，请稍候（约 8 秒）…</div>
+<button id="copyBtn">复制诊断结果 → 粘贴发给助手</button>
+<div class="tip">点按钮复制全部结果，粘贴到聊天框发我。诊断只读，不改你任何数据。</div>
+<textarea id="out" readonly></textarea>
+<iframe id="app" src="./index.html?diagapp=1"></iframe>
 <script>
 const out = document.getElementById('out');
+const verdict = document.getElementById('verdict');
 const lines = [];
-function say(k, v){ lines.push(k + '：' + v); out.textContent = lines.join('\n'); }
+function say(k, v){ lines.push(k + '：' + v); out.value = lines.join('\n'); }
+function short(s, n){ s = String(s==null?'':s); return s.length>n ? s.slice(0,n)+'…(共'+s.length+')' : s; }
 
 say('诊断时间', new Date().toLocaleString('zh-CN'));
 say('打开方式', /Alpha|Android/i.test(navigator.userAgent) ? 'APK/WebView' : '普通浏览器');
-try { say('URL', location.href); } catch(e) {}
-try { say('UserAgent', navigator.userAgent.slice(0, 140)); } catch(e) {}
+say('URL', location.href);
 
-// 1. 本地存的数字（最关键）
-['dca.data.v2','dca.cfg.v2'].forEach(k => {
-  let v = null;
-  try { v = localStorage.getItem(k); } catch(e) { v = '读取失败:' + e.message; }
-  if (v && v.length > 1600) v = v.slice(0, 1600) + '…(共' + v.length + '字)';
-  say('本地存储 ' + k, v || '(空)');
-});
+// 1. 所有 localStorage 键
+const keys = Object.keys(localStorage);
+say('所有localStorage键', keys.join(', '));
+keys.forEach(k => say('KEY['+k+']', short(localStorage.getItem(k), 1400)));
 
-// 2. 线上 index.html 的版本
-fetch('./index.html?diag=' + Date.now(), {cache:'no-store'})
-  .then(r => r.text())
-  .then(t => say('线上index版本', (t.match(/20\d{6}[a-z]?/g)||[]).slice(0,3).join(' , ') || '未找到'))
-  .catch(e => say('线上index版本', '失败:' + e.message));
+// 2. iframe 里加载主界面，读它实际显示的数字和版本（决定性）
+setTimeout(() => {
+  try {
+    const d = document.getElementById('app').contentDocument;
+    const txt = d.body.innerText;
+    say('【主界面】版本', (txt.match(/20\d{6}[a-z]?/g)||[]).slice(0,2).join(' , ') || '未找到');
+    say('【主界面】含4.093', txt.includes('4.093') ? '是⚠' : '否');
+    say('【主界面】含27826', txt.includes('27826') ? '是✓' : '否');
+    // 抽含数字的片段
+    const nums = txt.match(/\d+\.\d{2,4}/g) || [];
+    say('【主界面】所有小数', nums.slice(0,30).join(' , '));
+    // 找 4.093 上下文
+    const i = txt.indexOf('4.093');
+    if (i>=0) say('【主界面】4.093上下文', txt.slice(Math.max(0,i-60), i+60).replace(/\n/g,' '));
+    // 读 iframe 里的 DATA 和 CFG（同源，脚本作用域变量读不到，但可试 window）
+    try {
+      const w = document.getElementById('app').contentWindow;
+      say('【主界面】window.DATA', w.DATA ? JSON.stringify(w.DATA.ndx||w.DATA) : '不可见(正常)');
+    } catch(e){ say('【主界面】window.DATA', '不可见: '+e.message); }
+  } catch(e){ say('【主界面】读取失败', e.message); }
 
-// 3. 云端 data.json
-fetch('./data.json?diag=' + Date.now(), {cache:'no-store'})
-  .then(r => r.text())
-  .then(t => say('云端data.json', t.length > 900 ? t.slice(0, 900) + '…' : t))
-  .catch(e => say('云端data.json', '失败:' + e.message));
-
-// 4. 三个数据源连通性
-function testScript(name, url, check){
-  return new Promise(res => {
-    const s = document.createElement('script'); s.charset = 'utf-8';
-    let settled = false;
-    const finish = r => { if(settled) return; settled = true; clearTimeout(timer); s.remove(); res(name + ' = ' + r); };
-    const timer = setTimeout(() => finish('超时(8秒)'), 8000);
-    s.onload = () => { try { finish(check()); } catch(e) { finish('ERR ' + e.message); } };
-    s.onerror = () => finish('加载失败');
-    s.src = url + (url.indexOf('?')>=0 ? '&' : '?') + '_=' + Date.now();
-    document.head.appendChild(s);
+  const stuck = keys.filter(k=>{
+    try { const j = JSON.parse(localStorage.getItem(k)); return JSON.stringify(j).includes('4.093'); } catch(e){ return false; }
   });
-}
-(async () => {
-  say('━━ 数据源连通性 ━━', '');
-  say(await testScript('腾讯实时 usNDX', 'https://qt.gtimg.cn/q=usNDX',
-    () => window.v_usNDX ? String(window.v_usNDX).slice(0,120) : '无 v_usNDX'));
-  say(await testScript('腾讯日线 usNDX', 'https://web.ifzq.gtimg.cn/appstock/app/usfqkline/get?_var=dg_usndx&param=usNDX,day,,,300,qfq',
-    () => { const d = window.dg_usndx; if(!d) return '无 dg_usndx'; const n = d.data && d.data.usNDX; const day = n && (n.day || n.qfqday) || []; return '行数=' + day.length + ' 最新=' + (day.length ? JSON.stringify(day[day.length-1]).slice(0,90) : '无'); }));
-  say(await testScript('东财净值 160213', 'https://fund.eastmoney.com/pingzhongdata/160213.js',
-    () => { const a = window.Data_netWorthTrend || []; return '行数=' + a.length + ' 最新=' + (a.length ? a[a.length-1].y : '无'); }));
-  say('━━ 诊断完成 ━━', '请截图全部内容');
-})();
+  if (stuck.length) verdict.textContent = '⚠ 本地存储里发现 4.093，在：' + stuck.join(',') + '。请复制结果发我。';
+  else verdict.textContent = '✅ 本地存储无 4.093。请复制结果发我（重点看【主界面】那几行）。';
+  say('━━ 完成 ━━', '把复制的内容全部发我');
+}, 8000);
+
+document.getElementById('copyBtn').onclick = function(){
+  const ta = document.getElementById('out');
+  ta.select(); ta.setSelectionRange(0, ta.value.length);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch(e){}
+  this.textContent = ok ? '已复制✓ 粘贴到聊天框发我' : '请长按下方文字全选复制';
+};
 </script>
 </body>
 </html>
