@@ -195,6 +195,42 @@ Object.keys(FACTORY_TARGETS).forEach(k => {
     else if (cur[field] != null) delete cur[field];
   });
 });
+/* 基金代码 → 指数数据源映射：按基金代码自动绑定，新增/删掉重加的标的（key 是 t+时间戳，
+   不在出厂快照里）也能拿到指数口径，不会退化成基金净值。
+   主动基金（如 005844 东方人工智能主题、002849 金信）没有对应指数，不在表内 → 继续走净值。 */
+const FUND_INDEX = {
+  "022459": { quoteCode: "sh000510", klineCode: "sh000510", klineApi: "fqkline" },   // 易方达中证A500
+  "000510": { quoteCode: "sh000510", klineCode: "sh000510", klineApi: "fqkline" },   // 中证A500指数
+  "019172": { klineCode: "usNDX", klineApi: "usfqkline" },                            // 纳指100平替（美股，无盘中实时）
+  "016452": { klineCode: "usNDX", klineApi: "usfqkline" },                            // 南方纳指100
+  "012733": { quoteCode: "cs930713", klineCode: "2.930713", klineApi: "eastmoney" },  // 易方达AI→CS人工智
+  "000218": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },    // 国泰黄金ETF联接→国泰黄金ETF
+  "518800": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },
+  "518880": { quoteCode: "sh518880", klineCode: "sh518880", klineApi: "fqkline" }     // 华安黄金ETF
+};
+function indexSourceForCode(code) {
+  const c = String(code || "").replace(/\D/g, "");
+  return FUND_INDEX[c] || null;
+}
+/* 名称兜底：只认明确的指数关键词，仅当 code 没配或认不出时才用。
+   刻意不按「人工智能/AI」匹配——主动基金「东方人工智能主题」也叫这个名，
+   它没有对应指数，必须走净值，不能误绑 CS人工智。 */
+function indexSourceForTarget(t) {
+  let src = indexSourceForCode(t.code);
+  if (src) return src;
+  const nm = String(t.label || "").replace(/\s/g, "");
+  if (/纳指|纳斯达克100/.test(nm)) return FUND_INDEX["019172"];
+  if (/A500|中证A500/.test(nm)) return FUND_INDEX["022459"];
+  if (/黄金ETF|黄金/.test(nm)) return FUND_INDEX["000218"];
+  return null;
+}
+/* 已手动配置 klineCode 的不动；未配置且能（按代码或名称）对应指数的，补回指数源。 */
+Object.keys(CFG.targets).forEach(k => {
+  const t = CFG.targets[k];
+  if (!t || typeof t !== "object" || t.klineCode) return;
+  const src = indexSourceForTarget(t);
+  if (src) Object.assign(t, src);
+});
 /* 自愈守卫：双轨/月定投自动开关是后加的字段，旧存档可能缺或被改坏。
    缺了就补回默认值，确保主页纳指卡一定显示单双轨，不用手动清缓存。 */
 const DUAL_DEFAULT = { key: "ndx", fund: "019172", baseLabel: "南方纳指100", baseFund: "016452", openDD: 15, closeDD: 10, daily: 10, source: "补仓子弹（余额宝）" };
@@ -925,6 +961,16 @@ function collectCfg() {
     t.label = q(card, '[data-tf="label"]').value.trim() || t.label;
     t.code = q(card, '[data-tf="code"]').value.trim();
     t.cap = parseFloat(q(card, '[data-tf="cap"]').value) || 0;
+    // 数据源三字段：留空就删掉，让「代码自动映射 / 基金净值」兜底重新生效
+    ["quoteCode", "klineCode", "klineApi"].forEach(f => {
+      const el = q(card, '[data-tf="' + f + '"]');
+      if (!el) return;
+      const v = el.value.trim();
+      if (v) t[f] = v; else delete t[f];
+    });
+    // 代码/名称变了就重新自动绑定（已手填的以上面表单值为准，这里只补没填的）
+    const src = indexSourceForTarget(t);
+    if (src) Object.keys(src).forEach(f => { if (!t[f]) t[f] = src[f]; });
     const levels = [...card.querySelectorAll(".minirow")].map(r => [
       parseFloat(q(r, '[data-lf="lv"]').value) || 0,
       parseFloat(q(r, '[data-lf="amt"]').value) || 0
@@ -972,7 +1018,11 @@ function pageSettings() {
       <div class="h">补仓标的 · ${esc(t.label)}</div>
       <div class="field"><label>名称</label><input class="inp" data-tf="label" value="${esc(t.label)}"></div>
       <div class="field"><label>代码</label><input class="inp" data-tf="code" value="${esc(t.code || "")}" placeholder="6位基金代码"></div>
-      <div class="tiny" style="margin:-2px 0 8px">填 6 位基金代码（或与定投列表同名），页面每天自动取该基金净值算回撤，无需配数据源。</div>
+      <div class="tiny" style="margin:-2px 0 8px">填 6 位基金代码。常见指数基金（A500/纳指/AI/黄金）已自动绑定对应指数，按指数实时+日线算回撤；主动基金（无对应指数）自动取该基金净值。</div>
+      <div class="field"><label>实时代码</label><input class="inp" data-tf="quoteCode" value="${esc(t.quoteCode || "")}" placeholder="如 sh000510 / cs930713，留空=不取盘中实时"></div>
+      <div class="field"><label>日线代码</label><input class="inp" data-tf="klineCode" value="${esc(t.klineCode || "")}" placeholder="如 sh000510 / usNDX / 2.930713"></div>
+      <div class="field"><label>日线源</label><input class="inp" data-tf="klineApi" value="${esc(t.klineApi || "")}" placeholder="fqkline / usfqkline / eastmoney，留空=基金净值"></div>
+      <div class="tiny" style="margin:-2px 0 8px">三行一般不用填，代码能认出来会自动带出。只有认不出的指数基金才手填：实时代码取腾讯行情（qt.gtimg.cn 的 q= 参数），日线代码+源按上面示例填。</div>
       <div class="field"><label>月封顶(元)</label><input class="inp" data-tf="cap" value="${t.cap}"></div>
       <div class="tiny" style="margin:10px 0 6px">档位：回撤达 <b>X%</b> → 补 <b>Y 元</b></div>
       ${lvRows}
