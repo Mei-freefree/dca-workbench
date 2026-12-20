@@ -1160,7 +1160,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220d";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220e";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1514,7 +1514,14 @@ render();
 /* ============ 8. 自动数据：读 Actions 生成的 data.json ============ */
 function applyAutoData(auto) {
   if (!auto || !auto.targets) return false;
-  if (auto.asOf && DATA.asOf && auto.asOf < DATA.asOf) return false;  // 本机手填的更新，不覆盖
+  // 守卫：本机手填的更新比你云端新 → 默认不覆盖。
+  // 但有个真实 bug：若某标的被误取成基金净值（如 160213 的 close=1.5），净值日期会把本机
+  // asOf 顶到云端之后，于是这里直接 return false，云端正确点位（纳指 2.7万）永远进不来，
+  // 净值就卡死。修正：只要任一「有指数映射」的标的 close 明显是净值(<100)，就强制继续走云端覆盖。
+  const navStuck = Object.keys(auto.targets).some(k =>
+    CFG.targets[k] && indexSourceForTarget(CFG.targets[k]) && DATA[k] &&
+    DATA[k].close > 0 && DATA[k].close < 100);
+  if (auto.asOf && DATA.asOf && auto.asOf < DATA.asOf && !navStuck) return false;
   Object.keys(auto.targets).forEach(k => {
     const t = auto.targets[k] || {};
     if (!(k in CFG.targets)) return;                     // 页面里没有这只标的就跳过
@@ -1623,6 +1630,10 @@ function applyLiveQuote() {
 /* 推断手动新增标的的基金代码：优先标的自己的 6 位代码，否则按名称在定投列表里找 */
 function fundCodeOf(tk) {
   if (!tk || tk.klineCode) return null;
+  // 防御：能明确对应指数的标的（A500/纳指/黄金/AI）绝不能退化成基金净值口径。
+  // 即便旧存档把 klineCode 冲空、code 写成了场外基金号（如 160213），也强制返回 null，
+  // 让 applyKline 走指数日线，避免 close 变成 1.5 这种净值、把 asOf 顶乱。
+  if (indexSourceForTarget(tk)) return null;
   const c = String(tk.code || "").replace(/\D/g, "");
   if (/^\d{6}$/.test(c)) return c;
   const nm = String(tk.label || "").replace(/\s/g, "");
