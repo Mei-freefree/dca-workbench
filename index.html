@@ -203,8 +203,12 @@ const FUND_INDEX = {
   "000510": { quoteCode: "sh000510", klineCode: "sh000510", klineApi: "fqkline" },   // 中证A500指数
   "019172": { klineCode: "usNDX", klineApi: "usfqkline" },                            // 纳指100平替（美股，无盘中实时）
   "016452": { klineCode: "usNDX", klineApi: "usfqkline" },                            // 南方纳指100
+  "160213": { klineCode: "usNDX", klineApi: "usfqkline" },                            // 国泰纳斯达克100(LOF)→同样跟纳斯达克100
   "012733": { quoteCode: "cs930713", klineCode: "2.930713", klineApi: "eastmoney" },  // 易方达AI→CS人工智
   "000218": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },    // 国泰黄金ETF联接→国泰黄金ETF
+  "000216": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },    // 华安黄金ETF联接A→黄金ETF
+  "000217": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },    // 华安黄金ETF联接C→黄金ETF
+  "002963": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },    // 易方达黄金ETF联接A→黄金ETF
   "518800": { quoteCode: "sh518800", klineCode: "sh518800", klineApi: "fqkline" },
   "518880": { quoteCode: "sh518880", klineCode: "sh518880", klineApi: "fqkline" }     // 华安黄金ETF
 };
@@ -1141,7 +1145,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220a";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220b";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
