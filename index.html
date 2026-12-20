@@ -121,7 +121,7 @@ const CFG = {
       klineCode: "sh000510", klineApi: "fqkline",  // 日线：页面自己取，算52周高，不靠GitHub
       levels: [[6,100],[12,100],[20,200],[30,200],[40,200]] },
     ndx:  { label: "纳斯达克100", code: "019172 平替", cap: 40,
-      // 美股在北京时间 14:25 尚未开盘，无当日实时，沿用隔夜收盘
+      quoteCode: "usNDX",   // 腾讯有纳指100实时行情（北京后半夜刷新可见），时间戳是美东时间
       klineCode: "usNDX", klineApi: "usfqkline",   // 美股日线必须用 usfqkline（fqkline 只回1行）
       levels: [[25,10],[30,10],[35,10],[40,10]] },
     ai50: { label: "易方达人工智能", code: "012733", cap: 150,
@@ -1160,7 +1160,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220c";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220d";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1540,25 +1540,42 @@ function beijingNow() {
   const n = new Date();
   return new Date(n.getTime() + (n.getTimezoneOffset() * 60000) + 8 * 3600000); // UTC+8
 }
-function inTradingWindow() {
-  const b = beijingNow();
-  const day = b.getDay();
-  if (day === 0 || day === 6) return false;                 // 周末不开盘
-  const m = b.getHours() * 60 + b.getMinutes();
-  return (m >= 9 * 60 + 30 && m <= 11 * 60 + 30) || (m >= 13 * 60 && m <= 15 * 60);
+/* 行情时间戳两种格式：
+   A股  sh000510/cs930713/sh518800 → "20261123143000"（北京时间的年月日时分秒）
+   美股  usNDX → "2026-12-18 17:15:59"（美东时间，带横杠空格）
+   旧代码只认 A股格式，导致纳指实时价即使取到也被解析成乱码日期丢掉。 */
+function parseQuoteStamp(s) {
+  s = String(s || "").trim();
+  if (!s) return null;
+  const a = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/);
+  if (a) return { date: a[1] + "-" + a[2] + "-" + a[3], time: a[4] + ":" + a[5], tz: "Asia/Shanghai" };
+  const b = s.match(/^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})/);
+  if (b) return { date: b[1] + "-" + b[2] + "-" + b[3], time: b[4] + ":" + b[5], tz: "America/New_York" };
+  return null;
+}
+/* 某时区的当前日期串（Intl 自带夏令时换算，不用自己算美股/北京时差） */
+function dateInTZ(tz) {
+  const p = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const g = t => p.find(x => x.type === t).value;
+  return g("year") + "-" + g("month") + "-" + g("day");
+}
+/* 该市场此刻是否开盘——只用于决定显示「盘中」还是「最近收盘」，不决定是否取价。
+   取价与否只看行情自带时间戳是不是该市场的当天（见 applyLiveQuote），
+   这样后半夜美股开盘时纳指能刷出实时，收盘后自动退回最近收盘价。 */
+function marketOpen(tz) {
+  const p = new Intl.DateTimeFormat("en-US", { timeZone: tz, weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false }).formatToParts(new Date());
+  const g = t => p.find(x => x.type === t).value;
+  if (g("weekday") === "Sat" || g("weekday") === "Sun") return false;
+  const m = (Number(g("hour")) % 24) * 60 + Number(g("minute"));
+  return tz === "America/New_York" ? (m >= 570 && m <= 960) : ((m >= 570 && m <= 690) || (m >= 780 && m <= 900));
 }
 function applyLiveQuote() {
   const allCodes = Object.keys(CFG.targets).filter(k => CFG.targets[k].quoteCode);
   if (!allCodes.length) return Promise.resolve(false);
-  const trading = inTradingWindow();
-  // 所有有实时报价的标的（A500、AI）：只在交易时段用盘中价替换 close、不动日线算出的52周高。
-  // 52周高一律由 applyKline 每天自动算（AI 走东财日线），不再写死。
-  const codes = allCodes.filter(k => trading);
-  if (!codes.length) return Promise.resolve(false);
   let done = 0;
   return new Promise(resolve => {
     let changed = false;
-    codes.forEach(k => {
+    allCodes.forEach(k => {
       const tk = CFG.targets[k];
       const code = tk.quoteCode;
       const s = document.createElement("script");
@@ -1569,23 +1586,18 @@ function applyLiveQuote() {
           const v = window["v_" + code];
           const f = v ? v.split("~") : [];
           const price = parseFloat(f[3]);
-          const stamp = f[30] || "";                          // 20261123143000
-          const ymd = stamp.slice(0, 4) + "-" + stamp.slice(4, 6) + "-" + stamp.slice(6, 8);
-          const hhmm = stamp.slice(8, 10) + ":" + stamp.slice(10, 12);
-          const bj = beijingNow();
-          const todayStr = bj.getFullYear() + "-" + String(bj.getMonth() + 1).padStart(2, "0") +
-            "-" + String(bj.getDate()).padStart(2, "0");
-          if (isFinite(price) && price > 0 && DATA[k]) {
-            if (trading && ymd === todayStr && DATA[k].high > 0) {
-              DATA[k].close = price;                          // 只用盘中价替换当前值，52 周高不变（由日线每天算）
-              DATA[k].quote = "intraday";
-              DATA[k].quoteTime = hhmm;
-              if (ymd && (!DATA.asOf || ymd > DATA.asOf)) DATA.asOf = ymd;
-              changed = true;
-            }
+          const parsed = parseQuoteStamp(f[30] || "");
+          // 新鲜度按「行情所属市场的当地今天」判断：A股看北京时间、美股看美东时间。
+          // 后半夜刷新时美东还是当天交易日 → 取到实时；周末或美股收盘跨日 → 保留日线收盘价。
+          if (isFinite(price) && price > 0 && DATA[k] && DATA[k].high > 0 && parsed && parsed.date === dateInTZ(parsed.tz)) {
+            DATA[k].close = price;                          // 只用行情价替换当前值，52 周高不变（由日线每天算）
+            DATA[k].quote = marketOpen(parsed.tz) ? "intraday" : "close";
+            DATA[k].quoteTime = parsed.time + (parsed.tz === "America/New_York" ? " 美东" : "");
+            if (parsed.date > (DATA.asOf || "")) DATA.asOf = parsed.date;
+            changed = true;
           }
         } catch (e) { /* 解析失败就保留原值 */ }
-        if (++done === codes.length) {
+        if (++done === allCodes.length) {
           if (changed) {
             DATA.src = "live";
             save(K_DATA, DATA);
@@ -1594,7 +1606,7 @@ function applyLiveQuote() {
           resolve(changed);
         }
       };
-      s.onerror = () => { if (++done === codes.length) resolve(changed); };
+      s.onerror = () => { if (++done === allCodes.length) resolve(changed); };
       document.head.appendChild(s);
     });
   });
