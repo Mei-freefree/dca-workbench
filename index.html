@@ -171,6 +171,31 @@ const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); re
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let DATA = load(K_DATA, DEFAULT_DATA);
+/* ===== 净值串味硬兜底（2026-12-20）=====
+   指数标的（A500/纳指/CS人工智）的点位远大于基金单位净值。
+   旧存档曾把纳指 klineCode 冲空、code 写成 160213，applyKline 取到该基金净值 4.093
+   写进 close，App 就一直显示 4.093 而不是 27826.76。之前的"自愈"判断在乱存档上失效过。
+   这里记下云端 data.json 的权威值，渲染前强制清洗：只要指数标的 close 低于其量级下限，
+   就无条件用云端值覆盖——不再依赖任何条件判断。
+   黄金 ETF（sh518800 约 7~10 元）本就是小数值，不在下表内，不受影响。 */
+let CLOUD_DATA = null;
+const INDEX_MIN_CLOSE = { "sh000510": 1000, "usNDX": 10000, "2.930713": 1000 };
+const INDEX_FALLBACK = {
+  a500: { close: 4693.28, high: 6373.56 },
+  ndx:  { close: 25028.98, high: 31224.47 },
+  ai50: { close: 4732.09, high: 7668.91 }
+};
+function minCloseFor(tk, key) {
+  if (!tk) return 0;
+  // 按标准 key 兜底最可靠——即使 App 里 code/label 被改乱（如 160213），key 通常还在
+  if (key === "ndx") return 10000;
+  if (key === "a500") return 1000;
+  if (key === "ai50") return 1000;
+  // 新增标的（key 是 t+时间戳）靠 code 匹配已知指数源；主动基金/黄金ETF 不干预
+  const src = indexSourceForTarget(tk);
+  if (!src) return 0;
+  return INDEX_MIN_CLOSE[src.klineCode || tk.klineCode || ""] || 0;
+}
 /* 过滤历史残留的坏记录：缺标的/金额无效的直接丢掉，避免记录页渲染崩溃 */
 let LOG  = (load(K_LOG, []) || []).filter(r =>
   r && typeof r === "object" && r.target && isFinite(r.amount));
@@ -1156,11 +1181,29 @@ function quoteTag() {
 }
 
 function render() {
+  /* 净值串味硬清洗：渲染前每个指数标的，若 close 低于量级下限（比如纳指变成 4.093），
+     无条件用云端 data.json 的权威 close/high 覆盖；云端没有就用出厂兜底值。
+     这一步在 render 开头，任何来源（旧存档/applyKline/实时价）污染都能被拦住。 */
+  let cleaned = false;
+  Object.keys(CFG.targets).forEach(k => {
+    const tk = CFG.targets[k];
+    const min = minCloseFor(tk, k);
+    if (!min || !DATA[k]) return;
+    if (DATA[k].close > 0 && DATA[k].close < min) {
+      const cloud = CLOUD_DATA && CLOUD_DATA.targets && CLOUD_DATA.targets[k];
+      const fb = INDEX_FALLBACK[k] || {};
+      DATA[k].close = (cloud && cloud.close > min) ? cloud.close : (fb.close || DATA[k].close);
+      if (!(DATA[k].high > min)) DATA[k].high = (cloud && cloud.high > min) ? cloud.high : (fb.high || DATA[k].high);
+      DATA[k].quote = "close";
+      cleaned = true;
+    }
+  });
+  if (cleaned) { DATA.src = "auto"; save(K_DATA, DATA); }   // 脏存档被净化后写回，避免下次读回 4.093
   const srcTag = DATA.src === "live" ? "实时盘中"
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220e";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261220f";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1514,6 +1557,7 @@ render();
 /* ============ 8. 自动数据：读 Actions 生成的 data.json ============ */
 function applyAutoData(auto) {
   if (!auto || !auto.targets) return false;
+  CLOUD_DATA = auto;   // 记下云端权威值，供 render 前硬清洗使用（不受 applyKline 污染）
   // 守卫：本机手填的更新比你云端新 → 默认不覆盖。
   // 但有个真实 bug：若某标的被误取成基金净值（如 160213 的 close=1.5），净值日期会把本机
   // asOf 顶到云端之后，于是这里直接 return false，云端正确点位（纳指 2.7万）永远进不来，
@@ -1706,6 +1750,13 @@ function applyKline() {
             const close = last.c;
             const dstr = last.d;                         // 最新收盘日 YYYY-MM-DD
             if (!DATA[k]) DATA[k] = { close: 0, high: 0 };
+            /* 净值串味硬拦截：指数标的若取到远低于量级下限的 close（如纳指取成 4.093），
+               直接丢弃这次结果，不用净值覆盖正确点位。黄金ETF 等小数值标的 min=0 不受影响。 */
+            const min = minCloseFor(tk, k);
+            if (min && close < min) {
+              if (++done === keys.length) resolve(changed);
+              return;
+            }
             DATA[k].close = close;
             DATA[k].high = hi;
             if (hiPair) DATA[k].highDate = hiPair.d;
