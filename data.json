@@ -1,6 +1,6 @@
 {
-  "generated": "2026-12-21 23:55 UTC",
-  "lastRun": "2026-12-21 23:55:26",
+  "generated": "2026-12-22 00:18 UTC",
+  "lastRun": "2026-12-22 00:18:16",
   "targets": {
     "a500": {
       "label": "中证A500",
@@ -12,7 +12,7 @@
       "dd": 24.42,
       "quote": "close",
       "quoteTime": "",
-      "live": true,
+      "live": false,
       "next": 30,
       "nextPrice": 4461.49,
       "dropToNext": 7.38,

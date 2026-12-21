@@ -7,7 +7,7 @@
       "state": "double"
     }
   },
-  "lastRun": "2026-12-21 23:55:26",
+  "lastRun": "2026-12-22 00:18:16",
   "navs": {
     "002849": {
       "dwjz": 2.7168,
@@ -53,7 +53,7 @@
       "dd": 24.42,
       "high": 6373.56,
       "highDate": "2026-06-22",
-      "live": true,
+      "live": false,
       "quote": "close",
       "quoteTime": "",
       "src": "sina"
