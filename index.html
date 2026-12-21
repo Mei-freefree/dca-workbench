@@ -107,7 +107,7 @@ details summary::-webkit-details-marker{display:none}
    做法：每次升级把 APP_VERSION 改掉；页面加载时发现本地记录的不是本版本，
    就清掉 Cache Storage 里的旧缓存并强制从网络重载一次（带 _v 参数绕开 CDN 缓存）。
    版本号写进 localStorage，reload 后一致就不再触发，不会死循环。 */
-const APP_VERSION = "20261222a";
+const APP_VERSION = "20261222c";
 (function versionSentinel() {
   try {
     const KEY = "dca.boot.version";
@@ -156,10 +156,10 @@ const CFG = {
       // 012733=易方达中证人工智能主题ETF联接A，跟踪的正是该指数。
       quoteCode: "cs930713",
       klineCode: "2.930713", klineApi: "eastmoney",   // 东财日线：每天自动算52周高
-      // AI 于 2026-12-15 才纳入手动补仓纪律，当时回撤已达 39.55%，6/12/20/30 档早已跌破。
-      // 按「不追认已跌破浅档」原则，这几档记为「不追认」（不是「已消化」，也不是买过），
-      // 只有新破 40% 才首次触发。2026-12-22 起与真实补仓的「已消化」分开显示、可单档撤销。
-      startConsumed: [6,12,20,30],
+      // 2026-12-22 纪律口径修正：不预置任何「已消化 / 不追认」档位。
+      // 旧版 startConsumed:[6,12,20,30] 会在纳入纪律时自动把浅档标成已消化，
+      // 但飞飞从未补过 AI，页面却显示「已消化」，与记录页对不上。
+      // 现在一律按实记账：没补过的档位显示「已跌破·待补」，由飞飞自己决定要不要补。
       levels: [[6,10],[12,20],[20,30],[30,40],[40,50]] }
   },
   // 双轨定投（可多条）：把某只基金从「手动补仓」改为「条件定投开关」
@@ -343,27 +343,26 @@ Object.keys(CFG.targets).forEach(k => {
   if (DATA.used[k] == null) DATA.used[k] = 0;
   if (!DATA.consumed[k]) DATA.consumed[k] = [];
   if (!DATA.marked[k]) DATA.marked[k] = [];
-  // 新纳入纪律的标的：把启用时已跌破的浅档单独记为「不追认」，与真实补仓的「已消化」分开。
-  // 语义：这些档位在纳入纪律时就已经跌破，按「不追认已跌破浅档」不补；但不是买过，
-  // 因此显示「不追认·未补」而不是「已消化」，也不会和 LOG 里的真实记录混为一谈。
-  const sc = CFG.targets[k].startConsumed;
-  const seedFlag = "_seeded_" + k;
-  if (Array.isArray(sc) && !DATA[seedFlag]) {
-    DATA.startSkipped = DATA.startSkipped || {};
-    DATA.startSkipped[k] = [...(DATA.startSkipped[k] || []), ...sc.filter(lv => !(DATA.startSkipped[k] || []).includes(lv))];
-    DATA[seedFlag] = true;
-    save(K_DATA, DATA);
-  }
-  // 2026-12-22 一次性迁移：旧存档 startConsumed 被写进了 DATA.consumed[k]，
-  // 把这些「没补过却标成已消化」的档位移到 startSkipped，恢复真实账实一致。
-  // 只处理有 startConsumed 的标的（AI），A500 的真实已消化档一律不动。
-  if (Array.isArray(sc) && !DATA._consumedMigrated_20261222) {
-    DATA.startSkipped = DATA.startSkipped || {};
-    const real = (DATA.consumed[k] || []).filter(lv => LOG.some(r => r.target === k && r.level === lv));
-    const skipped = sc.filter(lv => !(DATA.consumed[k] || []).includes(lv) || !real.includes(lv));
-    DATA.consumed[k] = real;
-    DATA.startSkipped[k] = skipped;
-    DATA._consumedMigrated_20261222 = true;
+  // 2026-12-22 一次性清理：撤销旧版自动预置的「已消化 / 不追认 / 已补(未记账)」浅档。
+  // 旧逻辑把标的纳入纪律时已跌破的档位自动写进 consumed，但你并未补过；
+  // 现在一律按实际记账：只有 LOG 里有对应记录，或你亲手点「标已补」的档才算消化。
+  // A500 6/12/20 是 11 月真实补过 400 元的，其 consumed 由 DEFAULT_DATA 基线保留，不动；
+  // 只清旧版 startConsumed 对应的档（AI）以及无 LOG 支撑的 marked 标记。
+  if (!DATA._staleMarksCleaned_20261222) {
+    const legacySkipped = CFG.targets[k].startConsumed || [];
+    const logLevels = new Set(LOG.filter(r => r.target === k).map(r => r.level));
+    // 旧版 startConsumed 档 + 所有无 LOG 支撑的 marked 一律清掉；
+    // 唯一保留的默认基线是 DEFAULT_DATA.consumed.a500（11 月真实补过 400 元）。
+    const baseline = (k === "a500") ? (DEFAULT_DATA.consumed.a500 || []) : [];
+    DATA.consumed[k] = k === "a500" ? [...baseline]
+      : (DATA.consumed[k] || []).filter(lv => logLevels.has(lv));
+    DATA.marked[k] = (DATA.marked[k] || []).filter(lv => logLevels.has(lv));
+    // 顺手清掉旧版遗留字段，避免迁移逻辑反复作用
+    delete DATA.startSkipped;
+    delete DATA._seeded_ai50;
+    delete DATA._consumedMigrated_20261222;
+    delete DATA.startConsumed;
+    DATA._staleMarksCleaned_20261222 = true;
     save(K_DATA, DATA);
   }
 });
@@ -432,8 +431,7 @@ function consumedLevels(key) {
   const cur = dd(key);
   const base = (DATA.consumed && DATA.consumed[key]) || [];
   const marked = (DATA.marked && DATA.marked[key]) || [];   // 手工标记已补（不记账、不计额度）
-  const skipped = (DATA.startSkipped && DATA.startSkipped[key]) || []; // 纳入纪律时已跌破、不追认（没买过）
-  const s = new Set([...base, ...marked, ...skipped, ...LOG.filter(r => r.target === key).map(r => r.level)]);
+  const s = new Set([...base, ...marked, ...LOG.filter(r => r.target === key).map(r => r.level)]);
   // 反弹站上浅档 → 该档复活：当前回撤已收窄到该档以内（cur < lv），就不算已消化，
   // 下次再真正跌破时可重新提示。不改存储，只在计算层复活，避免连续多日买入。
   (CFG.targets[key].levels || []).forEach(([lv]) => { if (cur < lv) s.delete(lv); });
@@ -820,29 +818,26 @@ function pageLadder() {
     const rows = t.levels.map(([lv, amt]) => {
       const isDone = done.has(lv);
       const isMarked = marked.includes(lv);
-      const isSkipped = (DATA.startSkipped && DATA.startSkipped[key] || []).includes(lv);
       const active = cur >= lv;
       const price = high * (1 - lv / 100);
       const gap = close > 0 ? (close - price) / close * 100 : NaN;
       const st = isMarked ? '<span class="pill ok">已补(未记账)</span>'
-        : isDone && isSkipped ? '<span class="pill off">不追认·未补</span>'
         : isDone ? '<span class="pill ok">已消化</span>'
         : active ? '<span class="pill warn">已跌破·待补</span>'
         : `<span class="pill off">还差 ${isFinite(gap) ? gap.toFixed(2) : "-"}%</span>`;
-      // 操作列：不追认/已消化档位可单档撤销；待补档位可「记一笔」或「标已补」
+      // 操作列：默认「已跌破·待补」给「记一笔 / 标已补」；已消化/已标记可单档撤销
+      // 一笔补多档时用「勾选消化」批量处理，不必逐档点标已补
       let ops = "";
       if (isMarked) {
         ops = `<button class="btn ghost" data-unmark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px">撤销标记</button>`;
-      } else if (isDone && isSkipped) {
-        ops = `<button class="btn ghost" data-unskip="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px">改回待补</button>`;
       } else if (isDone && active) {
         ops = `<button class="btn ghost" data-undone="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px">撤销已消化</button>`;
       } else if (!isDone && active && !full) {
-        // 预填金额受“本月剩余额度”约束：剩余不足整档时只补剩余，绝不突破月封顶
         const room = t.cap - monthUsed;
         const prefill = Math.min(amt, room);
         ops = `<button class="btn ghost" data-log="${key}" data-lv="${lv}" data-amt="${prefill}" style="padding:3px 7px;font-size:11px">记一笔${prefill < amt ? `(${prefill})` : ""}</button>`
-            + `<button class="btn ghost" data-mark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px;margin-left:4px">标已补</button>`;
+            + `<button class="btn ghost" data-mark="${key}" data-lv="${lv}" style="padding:3px 7px;font-size:11px;margin-left:4px">标已补</button>`
+            + `<label class="tiny" style="margin-left:6px;white-space:nowrap"><input type="checkbox" class="batch-lv" data-batch-key="${esc(key)}" value="${lv}"> 批量</label>`;
       } else {
         ops = `<button class="btn ghost" disabled style="padding:3px 7px;font-size:11px">记一笔</button>`;
       }
@@ -867,6 +862,10 @@ function pageLadder() {
         <tr><th>档位 / 触发点</th><th>该补</th><th>状态</th><th></th></tr>
         ${rows}
       </table>
+      <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button class="btn ghost" data-batchmark="${esc(key)}" style="padding:4px 10px;font-size:11px">勾选档位标已补（不记账）</button>
+        <span class="tiny" id="batchmsg_${esc(key)}">一笔补多档时：记录页只记真实总额，再在这里一次勾选覆盖到的档位</span>
+      </div>
     </div>`;
   }).join("");
 }
@@ -878,10 +877,10 @@ function pageLog() {
   const er = editing ? LOG[EDITING_LOG] : null;
   const form = `<div class="card">
     <div class="h">${editing ? "编辑记录" : "手动记一笔"}${editing ? ' <button class="btn ghost" id="btn_canceledit" style="padding:2px 8px;font-size:11px;margin-left:6px">取消编辑</button>' : ""}</div>
-    <div class="tiny" style="margin-bottom:10px">${editing ? "改完点保存：日期、金额、档位都能改，额度与档位会自动重算。" : "补仓后记这里：会自动累加本月额度、消化对应档位。历史补仓可改日期金额。"}</div>
+    <div class="tiny" style="margin-bottom:10px">${editing ? "改完点保存：日期、金额、档位都能改，额度与档位会自动重算。" : "一笔订单只记真实总额；档位留空，再去档位页勾选这次覆盖到的档（不重复计额度）。"}</div>
     <div class="field"><label>标的</label><select id="m_target" class="inp">${opts}</select></div>
-    <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="如 30（留空=手动补）"></div>
-    <div class="field"><label>金额</label><input id="m_amount" class="inp" type="number" inputmode="decimal" placeholder="如 200"></div>
+    <div class="field"><label>档位</label><input id="m_level" class="inp" type="number" inputmode="numeric" placeholder="留空=不绑单档（一笔补多档时留空）"></div>
+    <div class="field"><label>金额</label><input id="m_amount" class="inp" type="number" inputmode="decimal" placeholder="支付宝实际扣款总额，如 300"></div>
     <div class="field"><label>日期</label><input id="m_date" class="inp" type="date" value="${DATA.asOf || ""}"></div>
     <button class="btn" id="btn_addlog" style="width:100%;margin-top:4px">${editing ? "保存修改" : "添加记录"}</button>
     <div class="tiny" id="addlogmsg" style="margin-top:8px;min-height:1em"></div>
@@ -1265,7 +1264,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261222a";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261222c";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
@@ -1448,7 +1447,6 @@ VIEW.addEventListener("click", e => {
     if (DATA.used) delete DATA.used[dk];
     if (DATA.consumed) delete DATA.consumed[dk];
     if (DATA.marked) delete DATA.marked[dk];
-    if (DATA.startSkipped) delete DATA.startSkipped[dk];
     saveCfg(); save(K_DATA, DATA); render(); return;
   }
   if (t.dataset.addtarget) {
@@ -1539,20 +1537,27 @@ VIEW.addEventListener("click", e => {
     }
     return;
   }
-  if (t.dataset.unskip) {
-    /* 把「不追认」档位改回待补：从 startSkipped 移除，按纪律可重新判断 */
-    const k = t.dataset.unskip, lv = Number(t.dataset.lv);
-    if (DATA.startSkipped && DATA.startSkipped[k]) {
-      DATA.startSkipped[k] = DATA.startSkipped[k].filter(x => x !== lv);
-      save(K_DATA, DATA); render();
-    }
+  if (t.dataset.batchmark) {
+    /* 一笔补多档：把勾选的档位一次性标为「已补(未记账)」，不重复计额度 */
+    const k = t.dataset.batchmark;
+    const boxes = [...document.querySelectorAll('.batch-lv[data-batch-key="' + k + '"]:checked')];
+    if (!boxes.length) { render(); return; }
+    if (!DATA.marked) DATA.marked = {};
+    if (!DATA.marked[k]) DATA.marked[k] = [];
+    let n = 0;
+    boxes.forEach(b => {
+      const lv = Number(b.value);
+      if (!DATA.marked[k].includes(lv)) { DATA.marked[k].push(lv); n++; }
+    });
+    save(K_DATA, DATA); render();
+    const hint = document.getElementById("batchmsg_" + k);
+    if (hint) hint.textContent = "已消化 " + n + " 档（不记账）";
     return;
   }
   if (t.dataset.reset) {
     /* 创新高复位：所有档位归零（含手工标记、不追认标记） */
     DATA.consumed[t.dataset.reset] = [];
     DATA.marked[t.dataset.reset] = [];
-    if (DATA.startSkipped) DATA.startSkipped[t.dataset.reset] = [];
     DATA.used[t.dataset.reset] = 0;
     save(K_DATA, DATA); render(); return;
   }
