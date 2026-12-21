@@ -107,7 +107,7 @@ details summary::-webkit-details-marker{display:none}
    做法：每次升级把 APP_VERSION 改掉；页面加载时发现本地记录的不是本版本，
    就清掉 Cache Storage 里的旧缓存并强制从网络重载一次（带 _v 参数绕开 CDN 缓存）。
    版本号写进 localStorage，reload 后一致就不再触发，不会死循环。 */
-const APP_VERSION = "20261222c";
+const APP_VERSION = "20261222d";
 (function versionSentinel() {
   try {
     const KEY = "dca.boot.version";
@@ -343,29 +343,30 @@ Object.keys(CFG.targets).forEach(k => {
   if (DATA.used[k] == null) DATA.used[k] = 0;
   if (!DATA.consumed[k]) DATA.consumed[k] = [];
   if (!DATA.marked[k]) DATA.marked[k] = [];
-  // 2026-12-22 一次性清理：撤销旧版自动预置的「已消化 / 不追认 / 已补(未记账)」浅档。
-  // 旧逻辑把标的纳入纪律时已跌破的档位自动写进 consumed，但你并未补过；
-  // 现在一律按实际记账：只有 LOG 里有对应记录，或你亲手点「标已补」的档才算消化。
-  // A500 6/12/20 是 11 月真实补过 400 元的，其 consumed 由 DEFAULT_DATA 基线保留，不动；
-  // 只清旧版 startConsumed 对应的档（AI）以及无 LOG 支撑的 marked 标记。
-  if (!DATA._staleMarksCleaned_20261222) {
-    const legacySkipped = CFG.targets[k].startConsumed || [];
-    const logLevels = new Set(LOG.filter(r => r.target === k).map(r => r.level));
-    // 旧版 startConsumed 档 + 所有无 LOG 支撑的 marked 一律清掉；
-    // 唯一保留的默认基线是 DEFAULT_DATA.consumed.a500（11 月真实补过 400 元）。
-    const baseline = (k === "a500") ? (DEFAULT_DATA.consumed.a500 || []) : [];
-    DATA.consumed[k] = k === "a500" ? [...baseline]
-      : (DATA.consumed[k] || []).filter(lv => logLevels.has(lv));
-    DATA.marked[k] = (DATA.marked[k] || []).filter(lv => logLevels.has(lv));
-    // 顺手清掉旧版遗留字段，避免迁移逻辑反复作用
-    delete DATA.startSkipped;
-    delete DATA._seeded_ai50;
-    delete DATA._consumedMigrated_20261222;
-    delete DATA.startConsumed;
-    DATA._staleMarksCleaned_20261222 = true;
-    save(K_DATA, DATA);
-  }
 });
+/* 2026-12-22 一次性清理：撤销旧版自动预置的「已消化 / 不追认 / 已补(未记账)」浅档。
+   必须放在上面的单标的循环之外、对每个 key 都执行——早期版本把完成标记写在循环内，
+   导致第一个标的(a500)清完就置位，后面的 ai50 假状态根本没清，页面仍显示「已消化」。
+   清理口径：一律按实际记账，只有 LOG 里有对应记录或亲手写过「标已补」的档才算消化；
+   唯一保留的默认基线是 A500 的 6/12/20（11 月真实补过 400 元）。 */
+if (!DATA._staleMarksCleaned_20261222d) {
+  Object.keys(CFG.targets).forEach(k => {
+    const logLevels = [...new Set(LOG.filter(r => r.target === k && r.level != null).map(r => r.level))];
+    const baseline = (k === "a500") ? (DEFAULT_DATA.consumed.a500 || []) : [];
+    // 已消化 = 出厂基线(A500 11月真实 400 元) + LOG 里真实记账的档位；其余一律清空
+    DATA.consumed[k] = k === "a500" ? [...new Set([...baseline, ...logLevels])] : [...logLevels];
+    // 「已补(未记账)」全部清空：旧版自动预置的假标记无法与手动点击区分，统一回到待补，
+    // 真补过的档位直接在档位页勾一下「标已补」即可，不影响额度。
+    DATA.marked[k] = [];
+  });
+  delete DATA.startSkipped;
+  delete DATA._seeded_ai50;
+  delete DATA._consumedMigrated_20261222;
+  delete DATA._staleMarksCleaned_20261222;
+  delete DATA.startConsumed;
+  DATA._staleMarksCleaned_20261222d = true;
+  save(K_DATA, DATA);
+}
 /* DATA 旧格式迁移：DATA.dual(单对象) → DATA.duals[key] */
 if (!DATA.duals || typeof DATA.duals !== "object") DATA.duals = {};
 if (DATA.dual && typeof DATA.dual === "object") {
@@ -1264,7 +1265,7 @@ function render() {
     : DATA.src === "kline" ? "页面自取·最新收盘"
     : DATA.src === "auto" ? `自动同步${DATA.generated ? "（" + DATA.generated + "）" : ""}`
     : "本机保存";
-  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261222c";
+  document.getElementById("asof").textContent = `数据基准 ${DATA.asOf}` + quoteTag() + " · " + srcTag + " · 版本 20261222d";
   // 仅在数据已就绪（自动同步或手动保存）后推进双轨状态；
   // 首次渲染用 DEFAULT_DATA 基准价，尚未同步，不能据此误判开轨
   if ((CFG.duals || []).length && DATA.src) dualSync();
