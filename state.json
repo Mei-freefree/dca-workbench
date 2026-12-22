@@ -2,12 +2,12 @@
   "duals": {
     "ndx": {
       "changed": false,
-      "dd": 10.88,
+      "dd": 10.65,
       "since": "2026-12-09",
       "state": "double"
     }
   },
-  "lastRun": "2026-12-22 00:18:16",
+  "lastRun": "2026-12-22 22:27:21",
   "navs": {
     "002849": {
       "dwjz": 2.7168,
@@ -48,20 +48,20 @@
   },
   "snapshot": {
     "a500": {
-      "asOf": "2026-12-21",
-      "close": 4816.99,
-      "dd": 24.42,
+      "asOf": "2026-12-22",
+      "close": 4767.24,
+      "dd": 25.2,
       "high": 6373.56,
       "highDate": "2026-06-22",
-      "live": false,
+      "live": true,
       "quote": "close",
       "quoteTime": "",
       "src": "sina"
     },
     "ndx": {
-      "asOf": "2026-12-18",
-      "close": 27826.76,
-      "dd": 10.88,
+      "asOf": "2026-12-21",
+      "close": 27897.92,
+      "dd": 10.65,
       "high": 31224.47,
       "highDate": "2026-10-06",
       "live": false,
